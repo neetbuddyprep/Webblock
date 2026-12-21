@@ -1,0 +1,2101 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Write app source
+        run: |
+          mkdir -p app/src/main/java/com/devil/blocker
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.devil.blocker'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.devil.blocker'
+                  minSdk 26
+                  targetSdk 33
+                  versionCode 4
+                  versionName '3.1'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="Focus Block" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".BlockService" android:exported="false"
+                  android:permission="android.permission.BIND_VPN_SERVICE">
+                <intent-filter><action android:name="android.net.VpnService"/></intent-filter>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/devil/blocker/Store.java <<'EOF'
+          package com.devil.blocker;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class Store {
+              public static volatile int version = 1;
+
+              public static class Pack {
+                  public final String id;
+                  public final String name;
+                  public final String subtitle;
+                  public final List<String> domains;
+
+                  public Pack(String id, String name, String subtitle, String... domains) {
+                      this.id = id;
+                      this.name = name;
+                      this.subtitle = subtitle;
+                      this.domains = Arrays.asList(domains);
+                  }
+              }
+
+              public static class LogEntry {
+                  public final long timeMs;
+                  public final String domain;
+
+                  public LogEntry(long timeMs, String domain) {
+                      this.timeMs = timeMs;
+                      this.domain = domain;
+                  }
+              }
+
+              public static final List<Pack> PACKS = Arrays.asList(
+                  new Pack("social", "Social Media", "Instagram, TikTok, X, Reddit, Facebook, Snapchat",
+                      "instagram.com", "facebook.com", "fb.com", "tiktok.com", "x.com",
+                      "twitter.com", "snapchat.com", "threads.net", "pinterest.com", "reddit.com"),
+                  new Pack("video", "Video & Streaming", "YouTube, Netflix, Twitch, Prime Video, Hotstar",
+                      "youtube.com", "youtu.be", "netflix.com", "twitch.tv",
+                      "primevideo.com", "hotstar.com", "disneyplus.com"),
+                  new Pack("gaming", "Gaming & Chat", "Discord, Steam, Roblox, Epic Games, Chess",
+                      "discord.com", "discordapp.com", "steampowered.com",
+                      "epicgames.com", "roblox.com", "chess.com"),
+                  new Pack("news", "Feeds & Forums", "Quora, Medium, 9GAG, Imgur, Hacker News",
+                      "quora.com", "medium.com", "buzzfeed.com", "9gag.com",
+                      "imgur.com", "news.ycombinator.com"),
+                  new Pack("shopping", "Shopping & Deals", "Amazon, Flipkart, Myntra, Meesho, eBay",
+                      "amazon.com", "amazon.in", "flipkart.com", "myntra.com",
+                      "meesho.com", "ajio.com", "ebay.com")
+              );
+
+              public static final String[][] DNS_OPTIONS = new String[][]{
+                  {"1.1.1.1", "Cloudflare", "Fast & privacy-first DNS"},
+                  {"94.140.14.14", "AdGuard DNS", "Blocks ads & trackers automatically"},
+                  {"8.8.8.8", "Google DNS", "Reliable global resolver"},
+                  {"9.9.9.9", "Quad9", "Security & malware protection"}
+              };
+
+              private final SharedPreferences prefs;
+
+              public Store(Context ctx) {
+                  this.prefs = ctx.getApplicationContext().getSharedPreferences("block", Context.MODE_PRIVATE);
+              }
+
+              public static String normalizeDomain(String raw) {
+                  if (raw == null) return null;
+                  String t = raw.trim().toLowerCase(Locale.ROOT);
+                  if (t.isEmpty()) return null;
+                  String h = Uri.parse(t.contains("://") ? t : "https://" + t).getHost();
+                  if (h == null || !h.contains(".") || h.contains(" ")) return null;
+                  if (h.startsWith("www.")) h = h.substring(4);
+                  while (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+                  return h.contains(".") ? h : null;
+              }
+
+              private void bump() { version++; }
+
+              // Custom blocked sites (compatible with legacy "sites" key)
+              public Set<String> getCustomSites() {
+                  return new TreeSet<>(prefs.getStringSet("sites", Collections.emptySet()));
+              }
+
+              public boolean addCustomSite(String domain) {
+                  Set<String> s = new HashSet<>(prefs.getStringSet("sites", Collections.emptySet()));
+                  boolean added = s.add(domain);
+                  prefs.edit().putStringSet("sites", s).apply();
+                  bump();
+                  return added;
+              }
+
+              public void removeCustomSite(String domain) {
+                  Set<String> s = new HashSet<>(prefs.getStringSet("sites", Collections.emptySet()));
+                  s.remove(domain);
+                  Set<String> p = new HashSet<>(prefs.getStringSet("paused_sites", Collections.emptySet()));
+                  p.remove(domain);
+                  prefs.edit().putStringSet("sites", s).putStringSet("paused_sites", p).apply();
+                  bump();
+              }
+
+              public Set<String> getPausedSites() {
+                  return new HashSet<>(prefs.getStringSet("paused_sites", Collections.emptySet()));
+              }
+
+              public boolean isSitePaused(String domain) {
+                  return prefs.getStringSet("paused_sites", Collections.emptySet()).contains(domain);
+              }
+
+              public void setSitePaused(String domain, boolean paused) {
+                  Set<String> p = new HashSet<>(prefs.getStringSet("paused_sites", Collections.emptySet()));
+                  if (paused) p.add(domain); else p.remove(domain);
+                  prefs.edit().putStringSet("paused_sites", p).apply();
+                  bump();
+              }
+
+              // Allowlist
+              public Set<String> getAllowSites() {
+                  return new TreeSet<>(prefs.getStringSet("allow_sites", Collections.emptySet()));
+              }
+
+              public boolean addAllowSite(String domain) {
+                  Set<String> s = new HashSet<>(prefs.getStringSet("allow_sites", Collections.emptySet()));
+                  boolean added = s.add(domain);
+                  prefs.edit().putStringSet("allow_sites", s).apply();
+                  bump();
+                  return added;
+              }
+
+              public void removeAllowSite(String domain) {
+                  Set<String> s = new HashSet<>(prefs.getStringSet("allow_sites", Collections.emptySet()));
+                  s.remove(domain);
+                  prefs.edit().putStringSet("allow_sites", s).apply();
+                  bump();
+              }
+
+              // Category Packs
+              public Set<String> getEnabledPacks() {
+                  return new HashSet<>(prefs.getStringSet("enabled_packs", Collections.emptySet()));
+              }
+
+              public boolean isPackEnabled(String packId) {
+                  return prefs.getStringSet("enabled_packs", Collections.emptySet()).contains(packId);
+              }
+
+              public void setPackEnabled(String packId, boolean enabled) {
+                  Set<String> s = new HashSet<>(prefs.getStringSet("enabled_packs", Collections.emptySet()));
+                  if (enabled) s.add(packId); else s.remove(packId);
+                  prefs.edit().putStringSet("enabled_packs", s).apply();
+                  bump();
+              }
+
+              public Set<String> getEffectiveBlockedDomains() {
+                  Set<String> result = new HashSet<>();
+                  Set<String> paused = getPausedSites();
+                  for (String s : getCustomSites()) {
+                      if (!paused.contains(s)) result.add(s);
+                  }
+                  Set<String> packs = getEnabledPacks();
+                  for (Pack p : PACKS) {
+                      if (packs.contains(p.id)) result.addAll(p.domains);
+                  }
+                  return result;
+              }
+
+              // Theme
+              public boolean isLightTheme() { return prefs.getBoolean("theme_light", false); }
+              public void setLightTheme(boolean light) { prefs.edit().putBoolean("theme_light", light).apply(); }
+
+              // DNS
+              public String getDnsServer() { return prefs.getString("dns_server", "1.1.1.1"); }
+              public void setDnsServer(String ip) { prefs.edit().putString("dns_server", ip).apply(); bump(); }
+
+              public String getDnsName() {
+                  String ip = getDnsServer();
+                  for (String[] opt : DNS_OPTIONS) {
+                      if (opt[0].equals(ip)) return opt[1];
+                  }
+                  return ip;
+              }
+
+              // Anti-DoH bypass protection (blocks browser DNS-over-HTTPS bootstrap domains)
+              public boolean isAntiDohEnabled() { return prefs.getBoolean("anti_doh", true); }
+              public void setAntiDohEnabled(boolean on) { prefs.edit().putBoolean("anti_doh", on).apply(); bump(); }
+
+              public static final Set<String> DOH_DOMAINS = new HashSet<>(Arrays.asList(
+                  "use-application-dns.net",
+                  "dns.google",
+                  "dns.google.com",
+                  "cloudflare-dns.com",
+                  "chrome.cloudflare-dns.com",
+                  "mozilla.cloudflare-dns.com",
+                  "dns.quad9.net",
+                  "doh.opendns.com",
+                  "dns.adguard.com",
+                  "dns.adguard-dns.com",
+                  "dns.nextdns.io",
+                  "mask.icloud.com",
+                  "mask-h2.icloud.com"
+              ));
+
+              // In-memory live DNS diagnostics (current session)
+              public static volatile int sessionQueries = 0;
+              private static final Deque<LogEntry> recentAllowed = new ArrayDeque<>();
+
+              public static void recordAllowed(String host) {
+                  sessionQueries++;
+                  synchronized (recentAllowed) {
+                      recentAllowed.addFirst(new LogEntry(System.currentTimeMillis(), host));
+                      while (recentAllowed.size() > 25) recentAllowed.removeLast();
+                  }
+              }
+
+              public static List<LogEntry> getRecentAllowed() {
+                  synchronized (recentAllowed) {
+                      return new ArrayList<>(recentAllowed);
+                  }
+              }
+
+              public static void clearRecentAllowed() {
+                  synchronized (recentAllowed) {
+                      recentAllowed.clear();
+                  }
+              }
+
+              // Mindful friction
+              public int getPauseSeconds() { return prefs.getInt("pause_seconds", 10); }
+              public void setPauseSeconds(int sec) { prefs.edit().putInt("pause_seconds", sec).apply(); }
+
+              public boolean isMathChallengeEnabled() { return prefs.getBoolean("math_challenge", false); }
+              public void setMathChallengeEnabled(boolean on) { prefs.edit().putBoolean("math_challenge", on).apply(); }
+
+              // Schedule
+              public boolean isScheduleEnabled() { return prefs.getBoolean("schedule_enabled", false); }
+              public void setScheduleEnabled(boolean on) { prefs.edit().putBoolean("schedule_enabled", on).apply(); bump(); }
+
+              public int getScheduleStart() { return prefs.getInt("schedule_start", 22 * 60); }
+              public int getScheduleEnd() { return prefs.getInt("schedule_end", 7 * 60); }
+
+              public void setScheduleWindow(int startMin, int endMin) {
+                  prefs.edit().putInt("schedule_start", startMin).putInt("schedule_end", endMin).apply();
+                  bump();
+              }
+
+              public static String formatMinutes(int mins) {
+                  int h = (mins / 60) % 24;
+                  int m = mins % 60;
+                  return String.format(Locale.ROOT, "%02d:%02d", h, m);
+              }
+
+              public boolean isWithinSchedule() {
+                  Calendar c = Calendar.getInstance();
+                  int now = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE);
+                  int start = getScheduleStart();
+                  int end = getScheduleEnd();
+                  if (start == end) return true;
+                  if (start < end) return now >= start && now < end;
+                  return now >= start || now < end;
+              }
+
+              // Focus Lock (Strict Timer)
+              public long getFocusLockUntil() { return prefs.getLong("focus_lock_until", 0L); }
+              public long getFocusLockDuration() { return prefs.getLong("focus_lock_duration", 0L); }
+
+              public void startFocusLock(long durationMs) {
+                  long until = System.currentTimeMillis() + durationMs;
+                  prefs.edit().putLong("focus_lock_until", until)
+                          .putLong("focus_lock_duration", durationMs).apply();
+                  bump();
+              }
+
+              public boolean isFocusLocked() {
+                  return System.currentTimeMillis() < getFocusLockUntil();
+              }
+
+              public boolean isBlockingActiveNow() {
+                  if (isFocusLocked()) return true;
+                  if (!isScheduleEnabled()) return true;
+                  return isWithinSchedule();
+              }
+
+              // Session start
+              public long getSessionStart() { return prefs.getLong("session_start", 0L); }
+              public void setSessionStart(long ts) { prefs.edit().putLong("session_start", ts).apply(); }
+
+              // Stats & Log
+              private String todayKey() {
+                  return new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(new Date());
+              }
+
+              private synchronized void ensureToday() {
+                  String today = todayKey();
+                  if (!today.equals(prefs.getString("today_date", ""))) {
+                      prefs.edit().putString("today_date", today)
+                              .putInt("today_blocked", 0)
+                              .putString("domain_counts", "").apply();
+                  }
+              }
+
+              public int getTodayBlocked() {
+                  ensureToday();
+                  return prefs.getInt("today_blocked", 0);
+              }
+
+              public int getTotalBlocked() {
+                  return prefs.getInt("total_blocked", 0);
+              }
+
+              public synchronized void recordBlock(String host, String matchedRule) {
+                  ensureToday();
+                  int today = prefs.getInt("today_blocked", 0) + 1;
+                  int total = prefs.getInt("total_blocked", 0) + 1;
+
+                  String key = (matchedRule != null && !matchedRule.isEmpty()) ? matchedRule : host;
+                  Map<String, Integer> counts = getTopBlockedMap();
+                  counts.put(key, counts.getOrDefault(key, 0) + 1);
+                  StringBuilder cb = new StringBuilder();
+                  for (Map.Entry<String, Integer> e : counts.entrySet()) {
+                      if (cb.length() > 0) cb.append('\n');
+                      cb.append(e.getKey()).append('=').append(e.getValue());
+                  }
+
+                  String existingLog = prefs.getString("recent_log", "");
+                  StringBuilder lb = new StringBuilder();
+                  lb.append(System.currentTimeMillis()).append('|').append(host);
+                  if (!existingLog.isEmpty()) {
+                      String[] lines = existingLog.split("\n");
+                      int limit = Math.min(lines.length, 59);
+                      for (int i = 0; i < limit; i++) {
+                          lb.append('\n').append(lines[i]);
+                      }
+                  }
+
+                  prefs.edit()
+                          .putInt("today_blocked", today)
+                          .putInt("total_blocked", total)
+                          .putString("domain_counts", cb.toString())
+                          .putString("recent_log", lb.toString())
+                          .apply();
+              }
+
+              public Map<String, Integer> getTopBlockedMap() {
+                  ensureToday();
+                  Map<String, Integer> map = new HashMap<>();
+                  String raw = prefs.getString("domain_counts", "");
+                  if (raw.isEmpty()) return map;
+                  for (String line : raw.split("\n")) {
+                      int eq = line.indexOf('=');
+                      if (eq > 0) {
+                          try {
+                              map.put(line.substring(0, eq), Integer.parseInt(line.substring(eq + 1)));
+                          } catch (Exception ignored) { }
+                      }
+                  }
+                  return map;
+              }
+
+              public List<LogEntry> getRecentLog() {
+                  List<LogEntry> out = new ArrayList<>();
+                  String raw = prefs.getString("recent_log", "");
+                  if (raw.isEmpty()) return out;
+                  for (String line : raw.split("\n")) {
+                      int sep = line.indexOf('|');
+                      if (sep > 0) {
+                          try {
+                              out.add(new LogEntry(Long.parseLong(line.substring(0, sep)), line.substring(sep + 1)));
+                          } catch (Exception ignored) { }
+                      }
+                  }
+                  return out;
+              }
+
+              public synchronized void clearActivityLog() {
+                  prefs.edit().putString("recent_log", "").putString("domain_counts", "").apply();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/devil/blocker/BlockService.java <<'EOF'
+          package com.devil.blocker;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.net.VpnService;
+          import android.os.ParcelFileDescriptor;
+          import android.system.*;
+          import java.io.*;
+          import java.net.*;
+          import java.nio.charset.StandardCharsets;
+          import java.util.*;
+          import java.util.concurrent.*;
+
+          // Dual-stack (IPv4 + IPv6) local DNS filter: intercepts both IPv4 & IPv6 DNS lookups.
+          public class BlockService extends VpnService {
+              public static volatile boolean on;
+              private volatile Thread worker;
+              private Store store;
+              private volatile Set<String> cachedBlocked = Collections.emptySet();
+              private volatile Set<String> cachedAllow = Collections.emptySet();
+              private volatile String cachedDns = "1.1.1.1";
+              private volatile boolean cachedAntiDoh = true;
+              private volatile int cachedVersion = -1;
+              private volatile long lastNotifUpdate = 0L;
+
+              @Override public int onStartCommand(Intent intent, int flags, int id) {
+                  if (store == null) store = new Store(this);
+                  if (intent != null && "STOP".equals(intent.getAction())) {
+                      worker = null;
+                      on = false;
+                      store.setSessionStart(0L);
+                      stopForeground(true);
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  on = true;
+                  if (store.getSessionStart() == 0L) {
+                      store.setSessionStart(System.currentTimeMillis());
+                  }
+                  refreshCache();
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("on", "Focus Block Protection",
+                          NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, buildNotification());
+                  if (worker == null) {
+                      worker = new Thread(this::run);
+                      worker.start();
+                  }
+                  return START_STICKY;
+              }
+
+              private Notification buildNotification() {
+                  Intent open = new Intent(this, MainActivity.class);
+                  open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent pi = PendingIntent.getActivity(this, 0, open,
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  int today = store.getTodayBlocked();
+                  String title = store.isFocusLocked()
+                          ? "Focus Lock Active"
+                          : (store.isBlockingActiveNow() ? "Focus Block is ON" : "Focus Block (Outside Schedule)");
+                  String text = today + " blocked today  •  DNS " + store.getDnsName();
+                  return new Notification.Builder(this, "on")
+                          .setSmallIcon(android.R.drawable.ic_lock_lock)
+                          .setContentTitle(title)
+                          .setContentText(text)
+                          .setContentIntent(pi)
+                          .setOngoing(true)
+                          .build();
+              }
+
+              private void maybeUpdateNotification() {
+                  long now = System.currentTimeMillis();
+                  if (now - lastNotifUpdate < 4000L) return;
+                  lastNotifUpdate = now;
+                  try {
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.notify(1, buildNotification());
+                  } catch (Exception ignored) { }
+              }
+
+              private void refreshCache() {
+                  int v = Store.version;
+                  if (v == cachedVersion) return;
+                  cachedBlocked = store.getEffectiveBlockedDomains();
+                  cachedAllow = store.getAllowSites();
+                  cachedDns = store.getDnsServer();
+                  cachedAntiDoh = store.isAntiDohEnabled();
+                  cachedVersion = v;
+              }
+
+              private void run() {
+                  ExecutorService pool = Executors.newFixedThreadPool(10);
+                  try {
+                      Builder b = new Builder().setSession("Focus Block")
+                              // IPv4 DNS interception
+                              .addAddress("10.111.0.2", 32)
+                              .addDnsServer("10.111.0.1")
+                              .addRoute("10.111.0.1", 32)
+                              // IPv6 DNS interception (closes mobile carrier IPv6 DNS leaks)
+                              .addAddress("fd00:1:fd00:1:fd00:1:fd00:2", 128)
+                              .addDnsServer("fd00:1:fd00:1:fd00:1:fd00:1")
+                              .addRoute("fd00:1:fd00:1:fd00:1:fd00:1", 128)
+                              .allowFamily(OsConstants.AF_INET)
+                              .allowFamily(OsConstants.AF_INET6);
+                      try { b.addDisallowedApplication(getPackageName()); } catch (Exception ignored) { }
+                      if (android.os.Build.VERSION.SDK_INT >= 29) b.setMetered(false);
+
+                      try (ParcelFileDescriptor tun = b.establish();
+                           FileInputStream in = new FileInputStream(tun.getFileDescriptor());
+                           FileOutputStream out = new FileOutputStream(tun.getFileDescriptor())) {
+                          StructPollfd poll = new StructPollfd();
+                          poll.fd = tun.getFileDescriptor();
+                          poll.events = (short) OsConstants.POLLIN;
+                          byte[] buf = new byte[32767];
+                          while (worker == Thread.currentThread()) {
+                              if (Os.poll(new StructPollfd[]{poll}, 500) <= 0) continue;
+                              int n = in.read(buf);
+                              if (n < 28) continue;
+                              byte[] p = Arrays.copyOf(buf, n);
+                              int version = (p[0] >> 4) & 0xF;
+                              if (version == 4) {
+                                  int ip = (p[0] & 0xF) * 4;
+                                  if (p[9] != 17 || n < ip + 20) continue;
+                                  if ((((p[ip + 2] & 255) << 8) | (p[ip + 3] & 255)) != 53) continue;
+                                  pool.execute(() -> answerV4(p, ip, out));
+                              } else if (version == 6) {
+                                  if (n < 60 || (p[6] & 0xFF) != 17) continue;
+                                  if ((((p[42] & 255) << 8) | (p[43] & 255)) != 53) continue;
+                                  pool.execute(() -> answerV6(p, out));
+                              }
+                          }
+                      }
+                  } catch (Exception e) {
+                      android.util.Log.e("FocusBlock", "VPN stopped", e);
+                  } finally {
+                      pool.shutdownNow();
+                      if (worker == Thread.currentThread()) {
+                          worker = null;
+                          on = false;
+                          if (store != null) store.setSessionStart(0L);
+                          stopSelf();
+                      }
+                  }
+              }
+
+              private byte[] resolveDns(byte[] q) {
+                  try {
+                      refreshCache();
+                      if (q.length < 13) return null;
+                      StringBuilder name = new StringBuilder();
+                      int i = 12;
+                      while (i < q.length && q[i] != 0) {
+                          int len = q[i++] & 255;
+                          if (len == 0 || i + len > q.length) return null;
+                          if (name.length() > 0) name.append('.');
+                          name.append(new String(q, i, len, StandardCharsets.US_ASCII));
+                          i += len;
+                      }
+                      if (i + 5 > q.length) return null;
+
+                      String host = name.toString().toLowerCase(Locale.ROOT);
+                      String matched = matchBlocked(host);
+                      if (matched != null) {
+                          Store.sessionQueries++;
+                          if (!Store.DOH_DOMAINS.contains(matched)) {
+                              store.recordBlock(host, matched);
+                              maybeUpdateNotification();
+                          }
+                          byte[] reply = Arrays.copyOf(q, i + 5);      // header + question
+                          reply[2] = (byte) 0x81;
+                          reply[3] = (byte) 0x83;                      // NXDOMAIN
+                          Arrays.fill(reply, 6, 12, (byte) 0);
+                          return reply;
+                      } else {
+                          Store.recordAllowed(host);
+                          try (DatagramSocket s = new DatagramSocket()) {
+                              protect(s);
+                              s.setSoTimeout(4000);
+                              s.send(new DatagramPacket(q, q.length, InetAddress.getByName(cachedDns), 53));
+                              DatagramPacket r = new DatagramPacket(new byte[4096], 4096);
+                              s.receive(r);
+                              return Arrays.copyOf(r.getData(), r.getLength());
+                          }
+                      }
+                  } catch (Exception ignored) {
+                      return null;
+                  }
+              }
+
+              private void answerV4(byte[] p, int ip, OutputStream out) {
+                  try {
+                      byte[] q = Arrays.copyOfRange(p, ip + 8, p.length);
+                      byte[] reply = resolveDns(q);
+                      if (reply == null) return;
+                      int udpLen = reply.length + 8;
+                      byte[] o = new byte[20 + udpLen];
+                      o[0] = 0x45;
+                      o[2] = (byte) (o.length >> 8);
+                      o[3] = (byte) o.length;
+                      o[8] = 64;
+                      o[9] = 17;
+                      System.arraycopy(p, 16, o, 12, 4);        // swap IPv4 addresses
+                      System.arraycopy(p, 12, o, 16, 4);
+                      int ipSum = sumBytes(o, 0, 20);
+                      while ((ipSum >>> 16) != 0) ipSum = (ipSum & 0xFFFF) + (ipSum >>> 16);
+                      int ipCsum = (~ipSum) & 0xFFFF;
+                      o[10] = (byte) (ipCsum >> 8);
+                      o[11] = (byte) ipCsum;
+
+                      o[20] = 0;
+                      o[21] = 53;                               // src port 53
+                      o[22] = p[ip];
+                      o[23] = p[ip + 1];                        // dst port = req src port
+                      o[24] = (byte) (udpLen >> 8);
+                      o[25] = (byte) udpLen;
+                      System.arraycopy(reply, 0, o, 28, reply.length);
+
+                      int uSum = sumBytes(o, 12, 8) + 17 + udpLen + sumBytes(o, 20, udpLen);
+                      int uCsum = foldUdpChecksum(uSum);
+                      o[26] = (byte) (uCsum >> 8);
+                      o[27] = (byte) uCsum;
+
+                      synchronized (out) { out.write(o); }
+                  } catch (Exception ignored) { }
+              }
+
+              private void answerV6(byte[] p, OutputStream out) {
+                  try {
+                      byte[] q = Arrays.copyOfRange(p, 48, p.length);
+                      byte[] reply = resolveDns(q);
+                      if (reply == null) return;
+                      int udpLen = reply.length + 8;
+                      byte[] o = new byte[40 + udpLen];
+                      o[0] = 0x60;                              // IPv6 version 6
+                      o[4] = (byte) (udpLen >> 8);
+                      o[5] = (byte) udpLen;
+                      o[6] = 17;                                // Next Header = UDP
+                      o[7] = 64;                                // Hop Limit
+                      System.arraycopy(p, 24, o, 8, 16);        // swap IPv6 addresses
+                      System.arraycopy(p, 8, o, 24, 16);
+
+                      o[40] = 0;
+                      o[41] = 53;                               // src port 53
+                      o[42] = p[40];
+                      o[43] = p[41];                            // dst port = req src port
+                      o[44] = (byte) (udpLen >> 8);
+                      o[45] = (byte) udpLen;
+                      System.arraycopy(reply, 0, o, 48, reply.length);
+
+                      int uSum = sumBytes(o, 8, 32)
+                              + ((udpLen >>> 16) & 0xFFFF) + (udpLen & 0xFFFF)
+                              + 17
+                              + sumBytes(o, 40, udpLen);
+                      int uCsum = foldUdpChecksum(uSum);
+                      o[46] = (byte) (uCsum >> 8);
+                      o[47] = (byte) uCsum;
+
+                      synchronized (out) { out.write(o); }
+                  } catch (Exception ignored) { }
+              }
+
+              private static int sumBytes(byte[] data, int off, int len) {
+                  int sum = 0;
+                  int i = off;
+                  int end = off + len;
+                  while (i + 1 < end) {
+                      sum += ((data[i] & 0xFF) << 8) | (data[i + 1] & 0xFF);
+                      i += 2;
+                  }
+                  if (i < end) sum += (data[i] & 0xFF) << 8;
+                  return sum;
+              }
+
+              private static int foldUdpChecksum(int sum) {
+                  while ((sum >>> 16) != 0) sum = (sum & 0xFFFF) + (sum >>> 16);
+                  int csum = (~sum) & 0xFFFF;
+                  return csum == 0 ? 0xFFFF : csum;
+              }
+
+              private String matchBlocked(String host) {
+                  if (!store.isBlockingActiveNow()) return null;
+                  if (cachedAntiDoh) {
+                      for (String d : Store.DOH_DOMAINS) {
+                          if (host.equals(d) || host.endsWith("." + d)) return d;
+                      }
+                  }
+                  for (String a : cachedAllow) {
+                      if (host.equals(a) || host.endsWith("." + a)) return null;
+                  }
+                  for (String b : cachedBlocked) {
+                      if (host.equals(b) || host.endsWith("." + b)) return b;
+                  }
+                  return null;
+              }
+
+              @Override public void onRevoke() {
+                  worker = null;
+                  on = false;
+                  if (store != null) store.setSessionStart(0L);
+                  stopSelf();
+              }
+
+              @Override public void onDestroy() {
+                  worker = null;
+                  on = false;
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/devil/blocker/UiKit.java <<'EOF'
+          package com.devil.blocker;
+
+          import android.content.Context;
+          import android.content.res.ColorStateList;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.*;
+          import android.widget.*;
+
+          public class UiKit {
+              public static class Palette {
+                  public final boolean light;
+                  public final int bg, card, cardAlt, border, text, muted;
+                  public final int accent, accentSoft, green, greenSoft, red, redSoft, amber, amberSoft;
+                  public final int navBg, onAccent;
+
+                  public Palette(boolean light) {
+                      this.light = light;
+                      if (light) {
+                          bg = 0xFFF4F6FA;
+                          card = 0xFFFFFFFF;
+                          cardAlt = 0xFFEDF1F7;
+                          border = 0xFFE2E8F0;
+                          text = 0xFF0F172A;
+                          muted = 0xFF64748B;
+                          accent = 0xFF4F46E5;
+                          accentSoft = 0x1A4F46E5;
+                          green = 0xFF059669;
+                          greenSoft = 0x1A059669;
+                          red = 0xFFDC2626;
+                          redSoft = 0x1ADC2626;
+                          amber = 0xFFD97706;
+                          amberSoft = 0x1AD97706;
+                          navBg = 0xFFFFFFFF;
+                          onAccent = 0xFFFFFFFF;
+                      } else {
+                          bg = 0xFF090C10;
+                          card = 0xFF121721;
+                          cardAlt = 0xFF1A2130;
+                          border = 0xFF232C3D;
+                          text = 0xFFF3F6FC;
+                          muted = 0xFF8893A7;
+                          accent = 0xFF5B7CFA;
+                          accentSoft = 0x265B7CFA;
+                          green = 0xFF10B981;
+                          greenSoft = 0x2410B981;
+                          red = 0xFFEF4444;
+                          redSoft = 0x24EF4444;
+                          amber = 0xFFF59E0B;
+                          amberSoft = 0x24F59E0B;
+                          navBg = 0xFF0D1119;
+                          onAccent = 0xFFFFFFFF;
+                      }
+                  }
+              }
+
+              private final Context ctx;
+              public final Palette p;
+
+              public UiKit(Context ctx, boolean light) {
+                  this.ctx = ctx;
+                  this.p = new Palette(light);
+              }
+
+              public int dp(int v) {
+                  return Math.round(v * ctx.getResources().getDisplayMetrics().density);
+              }
+
+              public GradientDrawable rounded(int fill, int radiusDp) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(fill);
+                  g.setCornerRadius(dp(radiusDp));
+                  return g;
+              }
+
+              public GradientDrawable bordered(int fill, int strokeColor, int radiusDp) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(fill);
+                  g.setStroke(dp(1), strokeColor);
+                  g.setCornerRadius(dp(radiusDp));
+                  return g;
+              }
+
+              public LinearLayout col() {
+                  LinearLayout l = new LinearLayout(ctx);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              public LinearLayout row() {
+                  LinearLayout l = new LinearLayout(ctx);
+                  l.setOrientation(LinearLayout.HORIZONTAL);
+                  l.setGravity(Gravity.CENTER_VERTICAL);
+                  return l;
+              }
+
+              public LinearLayout card() {
+                  LinearLayout l = col();
+                  l.setBackground(bordered(p.card, p.border, 16));
+                  l.setPadding(dp(18), dp(16), dp(18), dp(16));
+                  return l;
+              }
+
+              public TextView text(String s, float sp, int color, boolean bold) {
+                  TextView t = new TextView(ctx);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(color);
+                  if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                  else t.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+                  return t;
+              }
+
+              public TextView sectionLabel(String s) {
+                  TextView t = text(s.toUpperCase(java.util.Locale.ROOT), 11.5f, p.muted, true);
+                  t.setLetterSpacing(0.08f);
+                  return t;
+              }
+
+              public TextView badge(String label, int textColor, int bgColor) {
+                  TextView t = text(label, 11.5f, textColor, true);
+                  t.setBackground(rounded(bgColor, 50));
+                  t.setPadding(dp(11), dp(5), dp(11), dp(5));
+                  return t;
+              }
+
+              public TextView primaryButton(String label, int bgColor, int textColor, Runnable onClick) {
+                  TextView b = text(label, 14.5f, textColor, true);
+                  b.setGravity(Gravity.CENTER);
+                  b.setBackground(rounded(bgColor, 14));
+                  b.setPadding(dp(18), dp(14), dp(18), dp(14));
+                  b.setClickable(true);
+                  b.setOnClickListener(v -> onClick.run());
+                  return b;
+              }
+
+              public TextView outlineButton(String label, int textColor, Runnable onClick) {
+                  TextView b = text(label, 13.5f, textColor, true);
+                  b.setGravity(Gravity.CENTER);
+                  b.setBackground(bordered(p.cardAlt, p.border, 12));
+                  b.setPadding(dp(14), dp(11), dp(14), dp(11));
+                  b.setClickable(true);
+                  b.setOnClickListener(v -> onClick.run());
+                  return b;
+              }
+
+              public TextView avatar(String domain, boolean active) {
+                  String ch = (domain != null && !domain.isEmpty())
+                          ? domain.substring(0, 1).toUpperCase(java.util.Locale.ROOT) : "?";
+                  TextView t = text(ch, 15, active ? p.accent : p.muted, true);
+                  t.setGravity(Gravity.CENTER);
+                  t.setBackground(rounded(active ? p.accentSoft : p.cardAlt, 12));
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(38), dp(38));
+                  lp.rightMargin = dp(12);
+                  t.setLayoutParams(lp);
+                  return t;
+              }
+
+              public Switch toggle(boolean checked) {
+                  Switch sw = new Switch(ctx);
+                  sw.setChecked(checked);
+                  int[][] states = new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}};
+                  sw.setThumbTintList(new ColorStateList(states, new int[]{p.green, p.muted}));
+                  sw.setTrackTintList(new ColorStateList(states, new int[]{p.greenSoft, p.border}));
+                  return sw;
+              }
+
+              public View divider() {
+                  View v = new View(ctx);
+                  v.setBackgroundColor(p.border);
+                  v.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(1)));
+                  return v;
+              }
+
+              public void add(LinearLayout parent, View child, int topDp) {
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                  lp.topMargin = dp(topDp);
+                  parent.addView(child, lp);
+              }
+
+              // Custom crisp vector Shield emblem
+              public static class ShieldView extends View {
+                  private int ringColor;
+                  private int fillColor;
+                  private int iconColor;
+                  private int mode; // 0 = off, 1 = active, 2 = focus locked
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Path path = new Path();
+
+                  public ShieldView(Context ctx) {
+                      super(ctx);
+                  }
+
+                  public void setState(int mode, int ringColor, int fillColor, int iconColor) {
+                      this.mode = mode;
+                      this.ringColor = ringColor;
+                      this.fillColor = fillColor;
+                      this.iconColor = iconColor;
+                      invalidate();
+                  }
+
+                  @Override protected void onDraw(Canvas c) {
+                      float w = getWidth(), h = getHeight();
+                      float cx = w / 2f, cy = h / 2f;
+                      float r = Math.min(w, h) / 2f;
+
+                      // Outer soft halo
+                      paint.setStyle(Paint.Style.FILL);
+                      paint.setColor(ringColor);
+                      c.drawCircle(cx, cy, r * 0.96f, paint);
+
+                      // Inner circle
+                      paint.setColor(fillColor);
+                      c.drawCircle(cx, cy, r * 0.72f, paint);
+
+                      // Shield silhouette
+                      float sw = r * 0.44f;
+                      float sh = r * 0.50f;
+                      path.reset();
+                      path.moveTo(cx, cy - sh);
+                      path.lineTo(cx + sw, cy - sh * 0.62f);
+                      path.lineTo(cx + sw, cy + sh * 0.08f);
+                      path.cubicTo(cx + sw, cy + sh * 0.62f, cx + sw * 0.35f, cy + sh * 0.88f, cx, cy + sh);
+                      path.cubicTo(cx - sw * 0.35f, cy + sh * 0.88f, cx - sw, cy + sh * 0.62f, cx - sw, cy + sh * 0.08f);
+                      path.lineTo(cx - sw, cy - sh * 0.62f);
+                      path.close();
+
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeWidth(r * 0.08f);
+                      paint.setStrokeJoin(Paint.Join.ROUND);
+                      paint.setStrokeCap(Paint.Cap.ROUND);
+                      paint.setColor(iconColor);
+                      c.drawPath(path, paint);
+
+                      if (mode == 1) {
+                          // Checkmark inside shield
+                          Path ck = new Path();
+                          ck.moveTo(cx - sw * 0.38f, cy + sh * 0.02f);
+                          ck.lineTo(cx - sw * 0.08f, cy + sh * 0.30f);
+                          ck.lineTo(cx + sw * 0.42f, cy - sh * 0.24f);
+                          c.drawPath(ck, paint);
+                      } else if (mode == 2) {
+                          // Lock dot & bar inside shield
+                          paint.setStyle(Paint.Style.FILL);
+                          c.drawCircle(cx, cy - sh * 0.05f, r * 0.09f, paint);
+                          paint.setStyle(Paint.Style.STROKE);
+                          c.drawLine(cx, cy + sh * 0.02f, cx, cy + sh * 0.34f, paint);
+                      } else {
+                          // Diagonal slash / off dash
+                          c.drawLine(cx - sw * 0.30f, cy, cx + sw * 0.30f, cy, paint);
+                      }
+                  }
+              }
+
+              // Sleek rounded horizontal progress bar
+              public static class BarView extends View {
+                  private float progress = 0f;
+                  private int trackColor;
+                  private int fillColor;
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final RectF rect = new RectF();
+
+                  public BarView(Context ctx, int trackColor, int fillColor) {
+                      super(ctx);
+                      this.trackColor = trackColor;
+                      this.fillColor = fillColor;
+                  }
+
+                  public void setProgress(float p) {
+                      this.progress = Math.max(0f, Math.min(1f, p));
+                      invalidate();
+                  }
+
+                  @Override protected void onDraw(Canvas c) {
+                      float w = getWidth(), h = getHeight(), rad = h / 2f;
+                      paint.setColor(trackColor);
+                      rect.set(0, 0, w, h);
+                      c.drawRoundRect(rect, rad, rad, paint);
+                      if (progress > 0f) {
+                          paint.setColor(fillColor);
+                          rect.set(0, 0, Math.max(h, w * progress), h);
+                          c.drawRoundRect(rect, rad, rad, paint);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/devil/blocker/MainActivity.java <<'EOF'
+          package com.devil.blocker;
+
+          import android.app.*;
+          import android.content.*;
+          import android.net.VpnService;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.text.Editable;
+          import android.text.InputType;
+          import android.text.TextWatcher;
+          import android.view.*;
+          import android.widget.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private Store store;
+              private UiKit ui;
+              private int currentTab = 0;       // 0 Home, 1 Blocklist, 2 Activity, 3 Settings
+              private int blockSubTab = 0;      // 0 Custom, 1 Categories, 2 Allowlist
+              private String searchQuery = "";
+              private long pendingLockMs = 0L;
+
+              private FrameLayout contentHost;
+              private LinearLayout navBar;
+
+              // Live-updating Home references (updated smoothly without rebuilding scroll view)
+              private TextView liveSessionLabel;
+              private TextView liveBlockedToday;
+              private TextView liveLockRemaining;
+              private UiKit.BarView liveLockBar;
+              private boolean lastLockState = false;
+
+              private final Handler ticker = new Handler(Looper.getMainLooper());
+              private final Runnable tickTask = new Runnable() {
+                  @Override public void run() {
+                      if (currentTab == 0) updateHomeLive();
+                      ticker.postDelayed(this, 1000L);
+                  }
+              };
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  store = new Store(this);
+                  buildRoot();
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  renderTab();
+                  ticker.removeCallbacks(tickTask);
+                  ticker.postDelayed(tickTask, 1000L);
+              }
+
+              @Override protected void onPause() {
+                  super.onPause();
+                  ticker.removeCallbacks(tickTask);
+              }
+
+              private void buildRoot() {
+                  ui = new UiKit(this, store.isLightTheme());
+                  Window w = getWindow();
+                  w.setStatusBarColor(ui.p.bg);
+                  w.setNavigationBarColor(ui.p.navBg);
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      int flags = ui.p.light
+                              ? (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR)
+                              : 0;
+                      w.getDecorView().setSystemUiVisibility(flags);
+                  }
+
+                  LinearLayout root = ui.col();
+                  root.setBackgroundColor(ui.p.bg);
+
+                  contentHost = new FrameLayout(this);
+                  root.addView(contentHost, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+                  root.addView(ui.divider());
+
+                  navBar = ui.row();
+                  navBar.setBackgroundColor(ui.p.navBg);
+                  navBar.setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(10));
+                  root.addView(navBar, new LinearLayout.LayoutParams(-1, -2));
+
+                  setContentView(root);
+                  renderNav();
+                  renderTab();
+              }
+
+              private void renderNav() {
+                  navBar.removeAllViews();
+                  String[][] tabs = {
+                      {"\u25C8", "Home"},
+                      {"\u2298", "Blocklist"},
+                      {"\u25F4", "Activity"},
+                      {"\u2699", "Settings"}
+                  };
+                  for (int i = 0; i < tabs.length; i++) {
+                      final int idx = i;
+                      boolean active = (i == currentTab);
+                      LinearLayout item = ui.col();
+                      item.setGravity(Gravity.CENTER);
+                      item.setPadding(ui.dp(4), ui.dp(6), ui.dp(4), ui.dp(6));
+                      if (active) item.setBackground(ui.rounded(ui.p.accentSoft, 12));
+
+                      TextView ico = ui.text(tabs[i][0], 17, active ? ui.p.accent : ui.p.muted, active);
+                      ico.setGravity(Gravity.CENTER);
+                      TextView lbl = ui.text(tabs[i][1], 11, active ? ui.p.accent : ui.p.muted, active);
+                      lbl.setGravity(Gravity.CENTER);
+                      item.addView(ico);
+                      item.addView(lbl);
+                      item.setOnClickListener(v -> {
+                          if (currentTab != idx) {
+                              currentTab = idx;
+                              renderNav();
+                              renderTab();
+                          }
+                      });
+                      navBar.addView(item, new LinearLayout.LayoutParams(0, -2, 1f));
+                  }
+              }
+
+              private void renderTab() {
+                  liveSessionLabel = null;
+                  liveBlockedToday = null;
+                  liveLockRemaining = null;
+                  liveLockBar = null;
+                  contentHost.removeAllViews();
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFillViewport(true);
+                  scroll.setBackgroundColor(ui.p.bg);
+
+                  LinearLayout page = ui.col();
+                  page.setPadding(ui.dp(18), ui.dp(20), ui.dp(18), ui.dp(28));
+
+                  if (currentTab == 0) buildHome(page);
+                  else if (currentTab == 1) buildBlocklist(page);
+                  else if (currentTab == 2) buildActivity(page);
+                  else buildSettings(page);
+
+                  scroll.addView(page);
+                  contentHost.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+              }
+
+              // ==================== TAB 0: HOME ====================
+              private void buildHome(LinearLayout page) {
+                  boolean on = BlockService.on;
+                  boolean locked = store.isFocusLocked();
+                  boolean blockingNow = on && store.isBlockingActiveNow();
+                  lastLockState = locked;
+
+                  // Top header
+                  LinearLayout header = ui.row();
+                  LinearLayout titleCol = ui.col();
+                  titleCol.addView(ui.text("Focus Block", 24, ui.p.text, true));
+                  titleCol.addView(ui.text("Quiet the noise. Own your attention.", 13, ui.p.muted, false));
+                  header.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                  String pillText = locked ? "Focus Lock" : (blockingNow ? "Active" : (on ? "Scheduled" : "Paused"));
+                  int pillFg = locked ? ui.p.amber : (blockingNow ? ui.p.green : ui.p.muted);
+                  int pillBg = locked ? ui.p.amberSoft : (blockingNow ? ui.p.greenSoft : ui.p.cardAlt);
+                  header.addView(ui.badge(pillText, pillFg, pillBg));
+                  page.addView(header);
+
+                  // Hero Shield Card
+                  LinearLayout hero = ui.card();
+                  hero.setGravity(Gravity.CENTER_HORIZONTAL);
+                  hero.setPadding(ui.dp(20), ui.dp(26), ui.dp(20), ui.dp(22));
+
+                  UiKit.ShieldView shield = new UiKit.ShieldView(this);
+                  int sMode = locked ? 2 : (blockingNow ? 1 : 0);
+                  int sRing = locked ? ui.p.amberSoft : (blockingNow ? ui.p.greenSoft : ui.p.cardAlt);
+                  int sFill = locked ? 0x33F59E0B : (blockingNow ? 0x3310B981 : ui.p.border);
+                  int sIcon = locked ? ui.p.amber : (blockingNow ? ui.p.green : ui.p.muted);
+                  shield.setState(sMode, sRing, sFill, sIcon);
+                  LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ui.dp(92), ui.dp(92));
+                  slp.gravity = Gravity.CENTER_HORIZONTAL;
+                  hero.addView(shield, slp);
+
+                  String heroTitle = locked ? "Deep Focus Locked"
+                          : (blockingNow ? "Protection Active"
+                          : (on ? "Waiting for Schedule" : "Protection Off"));
+                  TextView ht = ui.text(heroTitle, 20, ui.p.text, true);
+                  ht.setGravity(Gravity.CENTER);
+                  ui.add(hero, ht, 14);
+
+                  liveSessionLabel = ui.text(sessionSubtitle(), 13.5f, ui.p.muted, false);
+                  liveSessionLabel.setGravity(Gravity.CENTER);
+                  ui.add(hero, liveSessionLabel, 4);
+
+                  if (locked) {
+                      TextView lockBtn = ui.primaryButton("Locked until Focus Timer ends", ui.p.cardAlt, ui.p.amber,
+                              () -> toast("Strict Focus Lock is active"));
+                      ui.add(hero, lockBtn, 18);
+                  } else {
+                      TextView mainBtn = ui.primaryButton(
+                              on ? "Stop Protection" : "Start Protection",
+                              on ? ui.p.cardAlt : ui.p.green,
+                              on ? ui.p.text : ui.p.onAccent,
+                              () -> {
+                                  if (BlockService.on) {
+                                      mindfulGuard("Stop Protection?", "Distractions will be reachable again.", () -> {
+                                          BlockService.on = false;
+                                          startService(new Intent(this, BlockService.class).setAction("STOP"));
+                                          renderTab();
+                                      });
+                                  } else {
+                                      startVpn();
+                                  }
+                              });
+                      ui.add(hero, mainBtn, 18);
+                  }
+                  ui.add(page, hero, 18);
+
+                  // 3 Metric Cards
+                  LinearLayout statsRow = ui.row();
+                  int activeRules = store.getEffectiveBlockedDomains().size();
+                  liveBlockedToday = addMetricCard(statsRow, String.valueOf(store.getTodayBlocked()), "Blocked Today", ui.p.accent, 0);
+                  addMetricCard(statsRow, String.valueOf(activeRules), "Active Rules", ui.p.green, 8);
+                  addMetricCard(statsRow, String.valueOf(store.getTotalBlocked()), "All-Time", ui.p.text, 8);
+                  ui.add(page, statsRow, 12);
+
+                  // Focus Timer / Strict Lock Card
+                  ui.add(page, ui.sectionLabel("Focus Session"), 22);
+                  LinearLayout focusCard = ui.card();
+                  if (locked) {
+                      LinearLayout topRow = ui.row();
+                      topRow.addView(ui.text("Strict Lock Active", 15, ui.p.amber, true),
+                              new LinearLayout.LayoutParams(0, -2, 1f));
+                      liveLockRemaining = ui.text(formatRemaining(store.getFocusLockUntil() - System.currentTimeMillis()),
+                              15, ui.p.text, true);
+                      topRow.addView(liveLockRemaining);
+                      focusCard.addView(topRow);
+
+                      liveLockBar = new UiKit.BarView(this, ui.p.cardAlt, ui.p.amber);
+                      LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, ui.dp(8));
+                      blp.topMargin = ui.dp(12);
+                      focusCard.addView(liveLockBar, blp);
+                      updateLockProgress();
+
+                      ui.add(focusCard, ui.text("Protection cannot be paused or sites removed until the timer finishes.",
+                              12.5f, ui.p.muted, false), 10);
+                  } else {
+                      focusCard.addView(ui.text("Lock in a distraction-free sprint", 15, ui.p.text, true));
+                      ui.add(focusCard, ui.text("Starts protection automatically and prevents turning it off early.",
+                              12.5f, ui.p.muted, false), 4);
+
+                      LinearLayout presets = ui.row();
+                      int[] mins = {25, 45, 60, 120};
+                      String[] labels = {"25m", "45m", "1h", "2h"};
+                      for (int i = 0; i < mins.length; i++) {
+                          final int m = mins[i];
+                          TextView chip = ui.outlineButton(labels[i], ui.p.text, () -> confirmFocusLock(m));
+                          LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
+                          if (i > 0) clp.leftMargin = ui.dp(8);
+                          presets.addView(chip, clp);
+                      }
+                      ui.add(focusCard, presets, 14);
+                  }
+                  ui.add(page, focusCard, 10);
+
+                  // Quick Actions Card
+                  ui.add(page, ui.sectionLabel("Quick Setup"), 22);
+                  LinearLayout infoRow = ui.card();
+                  LinearLayout r1 = ui.row();
+                  LinearLayout r1t = ui.col();
+                  r1t.addView(ui.text("DNS Resolver: " + store.getDnsName(), 14.5f, ui.p.text, true));
+                  String schedText = store.isScheduleEnabled()
+                          ? "Schedule: " + Store.formatMinutes(store.getScheduleStart()) + " – " + Store.formatMinutes(store.getScheduleEnd())
+                          : "Schedule: Always active when ON";
+                  r1t.addView(ui.text(schedText, 12.5f, ui.p.muted, false));
+                  r1.addView(r1t, new LinearLayout.LayoutParams(0, -2, 1f));
+                  r1.addView(ui.outlineButton("Configure", ui.p.accent, () -> {
+                      currentTab = 3;
+                      renderNav();
+                      renderTab();
+                  }));
+                  infoRow.addView(r1);
+                  ui.add(page, infoRow, 10);
+              }
+
+              private TextView addMetricCard(LinearLayout parent, String value, String label, int valColor, int leftDp) {
+                  LinearLayout c = ui.card();
+                  c.setPadding(ui.dp(12), ui.dp(14), ui.dp(12), ui.dp(14));
+                  c.setGravity(Gravity.CENTER_HORIZONTAL);
+                  TextView v = ui.text(value, 20, valColor, true);
+                  v.setGravity(Gravity.CENTER);
+                  TextView l = ui.text(label, 11.5f, ui.p.muted, false);
+                  l.setGravity(Gravity.CENTER);
+                  c.addView(v);
+                  ui.add(c, l, 2);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+                  lp.leftMargin = ui.dp(leftDp);
+                  parent.addView(c, lp);
+                  return v;
+              }
+
+              private String sessionSubtitle() {
+                  if (!BlockService.on) return "Tap below to activate local DNS protection";
+                  if (store.isScheduleEnabled() && !store.isBlockingActiveNow()) {
+                      return "Active again at " + Store.formatMinutes(store.getScheduleStart());
+                  }
+                  long start = store.getSessionStart();
+                  if (start <= 0L) return "Filtering DNS locally on your device";
+                  long sec = Math.max(0L, (System.currentTimeMillis() - start) / 1000L);
+                  long h = sec / 3600, m = (sec % 3600) / 60, s = sec % 60;
+                  if (h > 0) return String.format(Locale.ROOT, "Protected for %dh %02dm", h, m);
+                  if (m > 0) return String.format(Locale.ROOT, "Protected for %dm %02ds", m, s);
+                  return "Protected for " + s + "s";
+              }
+
+              private void updateHomeLive() {
+                  boolean locked = store.isFocusLocked();
+                  if (locked != lastLockState) {
+                      renderTab();
+                      return;
+                  }
+                  if (liveSessionLabel != null) liveSessionLabel.setText(sessionSubtitle());
+                  if (liveBlockedToday != null) liveBlockedToday.setText(String.valueOf(store.getTodayBlocked()));
+                  if (locked && liveLockRemaining != null) {
+                      liveLockRemaining.setText(formatRemaining(store.getFocusLockUntil() - System.currentTimeMillis()));
+                      updateLockProgress();
+                  }
+              }
+
+              private void updateLockProgress() {
+                  if (liveLockBar == null) return;
+                  long dur = Math.max(1L, store.getFocusLockDuration());
+                  long rem = Math.max(0L, store.getFocusLockUntil() - System.currentTimeMillis());
+                  liveLockBar.setProgress(1f - ((float) rem / (float) dur));
+              }
+
+              private String formatRemaining(long ms) {
+                  long sec = Math.max(0L, ms / 1000L);
+                  long h = sec / 3600, m = (sec % 3600) / 60, s = sec % 60;
+                  if (h > 0) return String.format(Locale.ROOT, "%d:%02d:%02d", h, m, s);
+                  return String.format(Locale.ROOT, "%02d:%02d", m, s);
+              }
+
+              private void confirmFocusLock(int minutes) {
+                  new AlertDialog.Builder(this)
+                          .setTitle("Start " + minutes + "m Focus Lock?")
+                          .setMessage("Protection will stay locked ON for " + minutes + " minutes. You won't be able to stop blocking or remove sites until it finishes.")
+                          .setNegativeButton("Cancel", null)
+                          .setPositiveButton("Lock In", (d, w) -> {
+                              long ms = minutes * 60_000L;
+                              if (BlockService.on) {
+                                  store.startFocusLock(ms);
+                                  startForegroundService(new Intent(this, BlockService.class));
+                                  renderTab();
+                              } else {
+                                  pendingLockMs = ms;
+                                  startVpn();
+                              }
+                          }).show();
+              }
+
+              // ==================== TAB 1: BLOCKLIST ====================
+              private void buildBlocklist(LinearLayout page) {
+                  LinearLayout header = ui.row();
+                  LinearLayout tc = ui.col();
+                  tc.addView(ui.text("Blocklist", 24, ui.p.text, true));
+                  tc.addView(ui.text("Manage custom sites, category packs & exceptions", 13, ui.p.muted, false));
+                  header.addView(tc, new LinearLayout.LayoutParams(0, -2, 1f));
+                  header.addView(ui.outlineButton("Bulk Add", ui.p.accent, this::showBulkImportDialog));
+                  page.addView(header);
+
+                  // Segmented sub-tabs
+                  Set<String> customSites = store.getCustomSites();
+                  Set<String> enabledPacks = store.getEnabledPacks();
+                  Set<String> allowSites = store.getAllowSites();
+
+                  LinearLayout seg = ui.row();
+                  seg.setBackground(ui.bordered(ui.p.card, ui.p.border, 14));
+                  seg.setPadding(ui.dp(4), ui.dp(4), ui.dp(4), ui.dp(4));
+                  String[] subLabels = {
+                      "Sites (" + customSites.size() + ")",
+                      "Packs (" + enabledPacks.size() + ")",
+                      "Allow (" + allowSites.size() + ")"
+                  };
+                  for (int i = 0; i < subLabels.length; i++) {
+                      final int idx = i;
+                      boolean active = (blockSubTab == i);
+                      TextView btn = ui.text(subLabels[i], 12.5f, active ? ui.p.onAccent : ui.p.muted, true);
+                      btn.setGravity(Gravity.CENTER);
+                      btn.setPadding(ui.dp(8), ui.dp(9), ui.dp(8), ui.dp(9));
+                      if (active) btn.setBackground(ui.rounded(ui.p.accent, 10));
+                      btn.setOnClickListener(v -> {
+                          blockSubTab = idx;
+                          renderTab();
+                      });
+                      seg.addView(btn, new LinearLayout.LayoutParams(0, -2, 1f));
+                  }
+                  ui.add(page, seg, 16);
+
+                  if (blockSubTab == 0) buildCustomSitesView(page, customSites);
+                  else if (blockSubTab == 1) buildPacksView(page);
+                  else buildAllowlistView(page, allowSites);
+              }
+
+              private void buildCustomSitesView(LinearLayout page, Set<String> sites) {
+                  // Add site bar
+                  LinearLayout addRow = ui.row();
+                  EditText input = new EditText(this);
+                  input.setSingleLine();
+                  input.setHint("e.g. instagram.com or paste URL");
+                  input.setHintTextColor(ui.p.muted);
+                  input.setTextColor(ui.p.text);
+                  input.setTextSize(14);
+                  input.setBackground(ui.bordered(ui.p.card, ui.p.border, 13));
+                  input.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
+                  addRow.addView(input, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                  TextView addBtn = ui.primaryButton("+ Add", ui.p.accent, ui.p.onAccent, () -> {
+                      String h = Store.normalizeDomain(input.getText().toString());
+                      if (h == null) { toast("Enter a valid domain, like reddit.com"); return; }
+                      store.addCustomSite(h);
+                      toast(h + " blocked");
+                      renderTab();
+                  });
+                  addBtn.setPadding(ui.dp(18), ui.dp(12), ui.dp(18), ui.dp(12));
+                  LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(-2, -2);
+                  abLp.leftMargin = ui.dp(8);
+                  addRow.addView(addBtn, abLp);
+                  ui.add(page, addRow, 14);
+
+                  LinearLayout listContainer = ui.col();
+
+                  // Search bar when > 4 sites (filters in-place without losing keyboard focus)
+                  if (sites.size() > 4) {
+                      EditText search = new EditText(this);
+                      search.setSingleLine();
+                      search.setHint("Filter blocked sites...");
+                      search.setHintTextColor(ui.p.muted);
+                      search.setTextColor(ui.p.text);
+                      search.setTextSize(13.5f);
+                      search.setText(searchQuery);
+                      search.setSelection(searchQuery.length());
+                      search.setBackground(ui.bordered(ui.p.cardAlt, ui.p.border, 12));
+                      search.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10));
+                      search.addTextChangedListener(new TextWatcher() {
+                          public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                          public void onTextChanged(CharSequence s, int a, int b, int c) {
+                              searchQuery = s.toString().trim().toLowerCase(Locale.ROOT);
+                          }
+                          public void afterTextChanged(Editable s) {
+                              populateCustomSites(listContainer, store.getCustomSites());
+                          }
+                      });
+                      ui.add(page, search, 10);
+                  }
+
+                  ui.add(page, listContainer, 4);
+                  populateCustomSites(listContainer, sites);
+              }
+
+              private void populateCustomSites(LinearLayout container, Set<String> sites) {
+                  container.removeAllViews();
+                  if (sites.isEmpty()) {
+                      LinearLayout empty = ui.card();
+                      empty.setGravity(Gravity.CENTER_HORIZONTAL);
+                      empty.setPadding(ui.dp(20), ui.dp(28), ui.dp(20), ui.dp(28));
+                      empty.addView(ui.text("No custom sites yet", 16, ui.p.text, true));
+                      TextView sub = ui.text("Add a distraction above or turn on a one-tap Category Pack.", 13, ui.p.muted, false);
+                      sub.setGravity(Gravity.CENTER);
+                      ui.add(empty, sub, 6);
+                      ui.add(container, empty, 10);
+                      return;
+                  }
+
+                  int shown = 0;
+                  for (String site : sites) {
+                      if (!searchQuery.isEmpty() && !site.contains(searchQuery)) continue;
+                      shown++;
+                      boolean paused = store.isSitePaused(site);
+
+                      LinearLayout row = ui.card();
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      row.setGravity(Gravity.CENTER_VERTICAL);
+                      row.setPadding(ui.dp(14), ui.dp(12), ui.dp(12), ui.dp(12));
+
+                      row.addView(ui.avatar(site, !paused));
+
+                      LinearLayout info = ui.col();
+                      info.addView(ui.text(site, 15, paused ? ui.p.muted : ui.p.text, true));
+                      info.addView(ui.text(paused ? "Paused" : "Blocking", 12, paused ? ui.p.muted : ui.p.green, false));
+                      row.addView(info, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                      Switch sw = ui.toggle(!paused);
+                      sw.setOnClickListener(v -> {
+                          boolean wantEnable = sw.isChecked();
+                          if (!wantEnable) {
+                              sw.setChecked(true);
+                              if (store.isFocusLocked()) { toast("Locked during Focus Session"); return; }
+                              mindfulGuard("Pause " + site + "?", "You will be able to visit this site.", () -> {
+                                  store.setSitePaused(site, true);
+                                  renderTab();
+                              });
+                          } else {
+                              store.setSitePaused(site, false);
+                              renderTab();
+                          }
+                      });
+                      row.addView(sw);
+
+                      TextView del = ui.text("\u2715", 16, ui.p.red, true);
+                      del.setPadding(ui.dp(12), ui.dp(8), ui.dp(6), ui.dp(8));
+                      del.setOnClickListener(v -> {
+                          if (store.isFocusLocked()) { toast("Locked during Focus Session"); return; }
+                          mindfulGuard("Remove " + site + "?", "This removes it from your blocklist.", () -> {
+                              store.removeCustomSite(site);
+                              renderTab();
+                          });
+                      });
+                      row.addView(del);
+
+                      ui.add(container, row, 10);
+                  }
+                  if (shown == 0) {
+                      LinearLayout none = ui.card();
+                      none.setGravity(Gravity.CENTER_HORIZONTAL);
+                      none.addView(ui.text("No matching sites", 14, ui.p.muted, false));
+                      ui.add(container, none, 10);
+                  }
+              }
+
+              private void buildPacksView(LinearLayout page) {
+                  ui.add(page, ui.text("Toggle curated packs to block entire distraction categories instantly.",
+                          13, ui.p.muted, false), 14);
+                  for (Store.Pack pack : Store.PACKS) {
+                      boolean enabled = store.isPackEnabled(pack.id);
+                      LinearLayout card = ui.card();
+                      LinearLayout top = ui.row();
+
+                      LinearLayout info = ui.col();
+                      LinearLayout titleRow = ui.row();
+                      titleRow.addView(ui.text(pack.name, 15.5f, ui.p.text, true));
+                      TextView cnt = ui.badge(pack.domains.size() + " sites",
+                              enabled ? ui.p.green : ui.p.muted,
+                              enabled ? ui.p.greenSoft : ui.p.cardAlt);
+                      LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+                      clp.leftMargin = ui.dp(8);
+                      titleRow.addView(cnt, clp);
+                      info.addView(titleRow);
+                      ui.add(info, ui.text(pack.subtitle, 12.5f, ui.p.muted, false), 4);
+                      top.addView(info, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                      Switch sw = ui.toggle(enabled);
+                      sw.setOnClickListener(v -> {
+                          boolean wantOn = sw.isChecked();
+                          if (!wantOn) {
+                              sw.setChecked(true);
+                              if (store.isFocusLocked()) { toast("Locked during Focus Session"); return; }
+                              mindfulGuard("Disable " + pack.name + "?",
+                                      "Sites in this pack will be unblocked.", () -> {
+                                          store.setPackEnabled(pack.id, false);
+                                          renderTab();
+                                      });
+                          } else {
+                              store.setPackEnabled(pack.id, true);
+                              toast(pack.name + " pack enabled");
+                              renderTab();
+                          }
+                      });
+                      top.addView(sw);
+                      card.addView(top);
+                      ui.add(page, card, 10);
+                  }
+              }
+
+              private void buildAllowlistView(LinearLayout page, Set<String> allow) {
+                  ui.add(page, ui.text("Exceptions always bypass Category Packs and Custom Blocks (e.g. music.youtube.com).",
+                          13, ui.p.muted, false), 14);
+
+                  LinearLayout addRow = ui.row();
+                  EditText input = new EditText(this);
+                  input.setSingleLine();
+                  input.setHint("e.g. music.youtube.com");
+                  input.setHintTextColor(ui.p.muted);
+                  input.setTextColor(ui.p.text);
+                  input.setTextSize(14);
+                  input.setBackground(ui.bordered(ui.p.card, ui.p.border, 13));
+                  input.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
+                  addRow.addView(input, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                  TextView addBtn = ui.primaryButton("+ Allow", ui.p.green, ui.p.onAccent, () -> {
+                      if (store.isFocusLocked()) { toast("Locked during Focus Session"); return; }
+                      String h = Store.normalizeDomain(input.getText().toString());
+                      if (h == null) { toast("Enter a valid domain"); return; }
+                      store.addAllowSite(h);
+                      toast(h + " allowlisted");
+                      renderTab();
+                  });
+                  addBtn.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12));
+                  LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(-2, -2);
+                  abLp.leftMargin = ui.dp(8);
+                  addRow.addView(addBtn, abLp);
+                  ui.add(page, addRow, 12);
+
+                  if (allow.isEmpty()) {
+                      LinearLayout empty = ui.card();
+                      empty.setGravity(Gravity.CENTER_HORIZONTAL);
+                      empty.setPadding(ui.dp(20), ui.dp(24), ui.dp(20), ui.dp(24));
+                      empty.addView(ui.text("No allowlisted exceptions", 15, ui.p.text, true));
+                      ui.add(page, empty, 12);
+                      return;
+                  }
+
+                  for (String site : allow) {
+                      LinearLayout row = ui.card();
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      row.setGravity(Gravity.CENTER_VERTICAL);
+                      row.setPadding(ui.dp(14), ui.dp(12), ui.dp(12), ui.dp(12));
+                      row.addView(ui.text(site, 15, ui.p.text, false), new LinearLayout.LayoutParams(0, -2, 1f));
+                      TextView del = ui.text("Remove", 13, ui.p.red, true);
+                      del.setPadding(ui.dp(10), ui.dp(6), ui.dp(6), ui.dp(6));
+                      del.setOnClickListener(v -> {
+                          store.removeAllowSite(site);
+                          renderTab();
+                      });
+                      row.addView(del);
+                      ui.add(page, row, 10);
+                  }
+              }
+
+              // ==================== TAB 2: ACTIVITY ====================
+              private void buildActivity(LinearLayout page) {
+                  LinearLayout header = ui.row();
+                  LinearLayout tc = ui.col();
+                  tc.addView(ui.text("Activity", 24, ui.p.text, true));
+                  tc.addView(ui.text("Real-time blocked DNS requests & insights", 13, ui.p.muted, false));
+                  header.addView(tc, new LinearLayout.LayoutParams(0, -2, 1f));
+                  header.addView(ui.outlineButton("Refresh", ui.p.accent, this::renderTab));
+                  page.addView(header);
+
+                  // Summary Banner
+                  LinearLayout sum = ui.card();
+                  LinearLayout sr = ui.row();
+                  LinearLayout left = ui.col();
+                  left.addView(ui.text(String.valueOf(store.getTodayBlocked()), 32, ui.p.accent, true));
+                  left.addView(ui.text("Distractions blocked today", 13, ui.p.muted, false));
+                  sr.addView(left, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                  LinearLayout right = ui.col();
+                  right.setGravity(Gravity.END);
+                  right.addView(ui.text(String.valueOf(store.getTotalBlocked()), 22, ui.p.text, true));
+                  right.addView(ui.text("All-time total", 12, ui.p.muted, false));
+                  sr.addView(right);
+                  sum.addView(sr);
+                  ui.add(page, sum, 16);
+
+                  // Top Distractions Chart
+                  Map<String, Integer> topMap = store.getTopBlockedMap();
+                  List<Map.Entry<String, Integer>> sorted = new ArrayList<>(topMap.entrySet());
+                  sorted.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+
+                  ui.add(page, ui.sectionLabel("Top Distractions Today"), 22);
+                  LinearLayout topCard = ui.card();
+                  if (sorted.isEmpty()) {
+                      topCard.addView(ui.text("No blocked attempts recorded today yet.", 13.5f, ui.p.muted, false));
+                  } else {
+                      int maxVal = Math.max(1, sorted.get(0).getValue());
+                      int count = Math.min(5, sorted.size());
+                      for (int i = 0; i < count; i++) {
+                          Map.Entry<String, Integer> e = sorted.get(i);
+                          LinearLayout r = ui.row();
+                          r.addView(ui.text(e.getKey(), 14, ui.p.text, true), new LinearLayout.LayoutParams(0, -2, 1f));
+                          r.addView(ui.text(e.getValue() + " hits", 12.5f, ui.p.muted, false));
+                          ui.add(topCard, r, i == 0 ? 0 : 12);
+
+                          UiKit.BarView bar = new UiKit.BarView(this, ui.p.cardAlt, ui.p.accent);
+                          bar.setProgress((float) e.getValue() / (float) maxVal);
+                          LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, ui.dp(7));
+                          blp.topMargin = ui.dp(6);
+                          topCard.addView(bar, blp);
+                      }
+                  }
+                  ui.add(page, topCard, 10);
+
+                  // Recent Blocked Log
+                  LinearLayout logHdr = ui.row();
+                  logHdr.addView(ui.sectionLabel("Recent Blocked Attempts"), new LinearLayout.LayoutParams(0, -2, 1f));
+                  TextView clear = ui.text("Clear", 12.5f, ui.p.red, true);
+                  clear.setOnClickListener(v -> {
+                      store.clearActivityLog();
+                      renderTab();
+                  });
+                  logHdr.addView(clear);
+                  ui.add(page, logHdr, 22);
+
+                  List<Store.LogEntry> logs = store.getRecentLog();
+                  LinearLayout logCard = ui.card();
+                  if (logs.isEmpty()) {
+                      logCard.addView(ui.text("Blocked DNS lookups will appear here in real time.", 13.5f, ui.p.muted, false));
+                  } else {
+                      SimpleDateFormat fmt = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
+                      int showN = Math.min(logs.size(), 25);
+                      for (int i = 0; i < showN; i++) {
+                          Store.LogEntry le = logs.get(i);
+                          if (i > 0) ui.add(logCard, ui.divider(), 10);
+                          LinearLayout lr = ui.row();
+                          TextView dot = ui.text("\u25CF", 10, ui.p.red, true);
+                          LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-2, -2);
+                          dlp.rightMargin = ui.dp(10);
+                          lr.addView(dot, dlp);
+                          lr.addView(ui.text(le.domain, 13.5f, ui.p.text, false), new LinearLayout.LayoutParams(0, -2, 1f));
+                          lr.addView(ui.text(fmt.format(new Date(le.timeMs)), 12, ui.p.muted, false));
+                          ui.add(logCard, lr, i == 0 ? 0 : 10);
+                      }
+                  }
+                  ui.add(page, logCard, 10);
+
+                  // Live DNS Diagnostics + Recent Allowed Queries (1-tap Block for redirect/mirror domains)
+                  LinearLayout diagHdr = ui.row();
+                  diagHdr.addView(ui.sectionLabel("Recent Allowed DNS (" + Store.sessionQueries + " intercepted)"),
+                          new LinearLayout.LayoutParams(0, -2, 1f));
+                  TextView clearA = ui.text("Clear", 12.5f, ui.p.muted, true);
+                  clearA.setOnClickListener(v -> {
+                      Store.clearRecentAllowed();
+                      renderTab();
+                  });
+                  diagHdr.addView(clearA);
+                  ui.add(page, diagHdr, 22);
+
+                  List<Store.LogEntry> allowed = Store.getRecentAllowed();
+                  LinearLayout allowCard = ui.card();
+                  if (allowed.isEmpty()) {
+                      allowCard.addView(ui.text(
+                              BlockService.on
+                                      ? "No DNS queries intercepted yet. If browsing still works, turn off Chrome Secure DNS and Android Private DNS."
+                                      : "Start protection to see live DNS queries here.",
+                              13, ui.p.muted, false));
+                  } else {
+                      int showA = Math.min(allowed.size(), 15);
+                      for (int i = 0; i < showA; i++) {
+                          Store.LogEntry le = allowed.get(i);
+                          if (i > 0) ui.add(allowCard, ui.divider(), 8);
+                          LinearLayout ar = ui.row();
+                          ar.addView(ui.text(le.domain, 13, ui.p.text, false), new LinearLayout.LayoutParams(0, -2, 1f));
+                          TextView blk = ui.badge("Block", ui.p.red, ui.p.redSoft);
+                          blk.setOnClickListener(v -> {
+                              String root = Store.normalizeDomain(le.domain);
+                              if (root != null) {
+                                  store.addCustomSite(root);
+                                  toast(root + " blocked");
+                                  renderTab();
+                              }
+                          });
+                          ar.addView(blk);
+                          ui.add(allowCard, ar, i == 0 ? 0 : 8);
+                      }
+                  }
+                  ui.add(page, allowCard, 10);
+              }
+
+              // ==================== TAB 3: SETTINGS ====================
+              private void buildSettings(LinearLayout page) {
+                  page.addView(ui.text("Settings", 24, ui.p.text, true));
+                  ui.add(page, ui.text("Customize friction, schedules, DNS & appearance", 13, ui.p.muted, false), 2);
+
+                  // Impulse Guard
+                  ui.add(page, ui.sectionLabel("Impulse Guard"), 20);
+                  LinearLayout guardCard = ui.card();
+                  guardCard.addView(ui.text("Mindful Pause Delay", 15, ui.p.text, true));
+                  ui.add(guardCard, ui.text("Wait time required before stopping protection or unblocking a site.", 12.5f, ui.p.muted, false), 2);
+
+                  LinearLayout delayRow = ui.row();
+                  int[] secs = {0, 10, 20, 30, 60};
+                  int curSec = store.getPauseSeconds();
+                  for (int i = 0; i < secs.length; i++) {
+                      final int s = secs[i];
+                      boolean sel = (s == curSec);
+                      TextView chip = ui.text(s == 0 ? "Off" : s + "s", 12.5f, sel ? ui.p.onAccent : ui.p.text, true);
+                      chip.setGravity(Gravity.CENTER);
+                      chip.setPadding(ui.dp(6), ui.dp(9), ui.dp(6), ui.dp(9));
+                      chip.setBackground(sel ? ui.rounded(ui.p.accent, 10) : ui.bordered(ui.p.cardAlt, ui.p.border, 10));
+                      chip.setOnClickListener(v -> {
+                          store.setPauseSeconds(s);
+                          renderTab();
+                      });
+                      LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
+                      if (i > 0) clp.leftMargin = ui.dp(6);
+                      delayRow.addView(chip, clp);
+                  }
+                  ui.add(guardCard, delayRow, 12);
+
+                  ui.add(guardCard, ui.divider(), 14);
+                  LinearLayout mathRow = ui.row();
+                  LinearLayout mathInfo = ui.col();
+                  mathInfo.addView(ui.text("Math Challenge", 15, ui.p.text, true));
+                  mathInfo.addView(ui.text("Solve a quick multiplication to disable protection", 12.5f, ui.p.muted, false));
+                  mathRow.addView(mathInfo, new LinearLayout.LayoutParams(0, -2, 1f));
+                  Switch mathSw = ui.toggle(store.isMathChallengeEnabled());
+                  mathSw.setOnCheckedChangeListener((b, ch) -> store.setMathChallengeEnabled(ch));
+                  mathRow.addView(mathSw);
+                  ui.add(guardCard, mathRow, 12);
+                  ui.add(page, guardCard, 10);
+
+                  // Daily Schedule
+                  ui.add(page, ui.sectionLabel("Daily Schedule"), 22);
+                  LinearLayout schedCard = ui.card();
+                  LinearLayout schedRow = ui.row();
+                  LinearLayout schedInfo = ui.col();
+                  schedInfo.addView(ui.text("Scheduled Blocking", 15, ui.p.text, true));
+                  schedInfo.addView(ui.text("Block only during chosen hours (unless Focus Lock is on)", 12.5f, ui.p.muted, false));
+                  schedRow.addView(schedInfo, new LinearLayout.LayoutParams(0, -2, 1f));
+                  Switch schedSw = ui.toggle(store.isScheduleEnabled());
+                  schedSw.setOnCheckedChangeListener((b, ch) -> {
+                      store.setScheduleEnabled(ch);
+                      renderTab();
+                  });
+                  schedRow.addView(schedSw);
+                  schedCard.addView(schedRow);
+
+                  if (store.isScheduleEnabled()) {
+                      LinearLayout times = ui.row();
+                      TextView startBtn = ui.outlineButton("Start: " + Store.formatMinutes(store.getScheduleStart()), ui.p.text,
+                              () -> pickTime(store.getScheduleStart(), min -> {
+                                  store.setScheduleWindow(min, store.getScheduleEnd());
+                                  renderTab();
+                              }));
+                      TextView endBtn = ui.outlineButton("End: " + Store.formatMinutes(store.getScheduleEnd()), ui.p.text,
+                              () -> pickTime(store.getScheduleEnd(), min -> {
+                                  store.setScheduleWindow(store.getScheduleStart(), min);
+                                  renderTab();
+                              }));
+                      times.addView(startBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+                      LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -2, 1f);
+                      elp.leftMargin = ui.dp(10);
+                      times.addView(endBtn, elp);
+                      ui.add(schedCard, times, 14);
+                  }
+                  ui.add(page, schedCard, 10);
+
+                  // Upstream DNS
+                  ui.add(page, ui.sectionLabel("Upstream DNS Resolver"), 22);
+                  LinearLayout dnsCard = ui.card();
+                  String curDns = store.getDnsServer();
+                  for (int i = 0; i < Store.DNS_OPTIONS.length; i++) {
+                      final String ip = Store.DNS_OPTIONS[i][0];
+                      final String name = Store.DNS_OPTIONS[i][1];
+                      final String desc = Store.DNS_OPTIONS[i][2];
+                      boolean sel = ip.equals(curDns);
+                      if (i > 0) ui.add(dnsCard, ui.divider(), 10);
+                      LinearLayout r = ui.row();
+                      LinearLayout info = ui.col();
+                      info.addView(ui.text(name + "  (" + ip + ")", 14.5f, sel ? ui.p.accent : ui.p.text, true));
+                      info.addView(ui.text(desc, 12.5f, ui.p.muted, false));
+                      r.addView(info, new LinearLayout.LayoutParams(0, -2, 1f));
+                      r.addView(ui.text(sel ? "\u25C9" : "\u25CB", 18, sel ? ui.p.accent : ui.p.muted, true));
+                      r.setOnClickListener(v -> {
+                          store.setDnsServer(ip);
+                          toast("DNS set to " + name);
+                          renderTab();
+                      });
+                      ui.add(dnsCard, r, i == 0 ? 0 : 10);
+                  }
+                  ui.add(dnsCard, ui.divider(), 14);
+                  LinearLayout dohRow = ui.row();
+                  LinearLayout dohInfo = ui.col();
+                  dohInfo.addView(ui.text("Block Browser DoH Bypass", 14.5f, ui.p.text, true));
+                  dohInfo.addView(ui.text("Stops Chrome & apps from bypassing Focus Block via encrypted DNS", 12, ui.p.muted, false));
+                  dohRow.addView(dohInfo, new LinearLayout.LayoutParams(0, -2, 1f));
+                  Switch dohSw = ui.toggle(store.isAntiDohEnabled());
+                  dohSw.setOnCheckedChangeListener((b, ch) -> store.setAntiDohEnabled(ch));
+                  dohRow.addView(dohSw);
+                  ui.add(dnsCard, dohRow, 12);
+                  ui.add(page, dnsCard, 10);
+
+                  // Appearance & Backup
+                  ui.add(page, ui.sectionLabel("Appearance & Data"), 22);
+                  LinearLayout appCard = ui.card();
+                  LinearLayout themeRow = ui.row();
+                  LinearLayout themeInfo = ui.col();
+                  themeInfo.addView(ui.text("Light Theme", 15, ui.p.text, true));
+                  themeInfo.addView(ui.text("Switch between OLED Dark and Clean Light", 12.5f, ui.p.muted, false));
+                  themeRow.addView(themeInfo, new LinearLayout.LayoutParams(0, -2, 1f));
+                  Switch themeSw = ui.toggle(store.isLightTheme());
+                  themeSw.setOnCheckedChangeListener((b, ch) -> {
+                      store.setLightTheme(ch);
+                      buildRoot();
+                  });
+                  themeRow.addView(themeSw);
+                  appCard.addView(themeRow);
+
+                  ui.add(appCard, ui.divider(), 14);
+                  LinearLayout backupRow = ui.row();
+                  backupRow.addView(ui.outlineButton("Copy Blocklist", ui.p.text, this::copyBlocklist),
+                          new LinearLayout.LayoutParams(0, -2, 1f));
+                  LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, -2, 1f);
+                  ilp.leftMargin = ui.dp(10);
+                  backupRow.addView(ui.outlineButton("Import Sites", ui.p.accent, this::showBulkImportDialog), ilp);
+                  ui.add(appCard, backupRow, 14);
+                  ui.add(page, appCard, 10);
+
+                  // System Reliability
+                  ui.add(page, ui.sectionLabel("Make Protection Stronger"), 22);
+                  LinearLayout sysCard = ui.card();
+                  sysCard.addView(ui.text("Turn off Private DNS (and browser Secure DNS) and enable Always-on VPN so blocking cannot be bypassed.",
+                          12.5f, ui.p.muted, false));
+                  ui.add(sysCard, ui.outlineButton("Network Settings (Private DNS)", ui.p.text,
+                          () -> openSystem(Settings.ACTION_WIRELESS_SETTINGS)), 12);
+                  ui.add(sysCard, ui.outlineButton("VPN Settings (Always-on)", ui.p.text,
+                          () -> openSystem(Settings.ACTION_VPN_SETTINGS)), 8);
+                  ui.add(sysCard, ui.outlineButton("Battery Optimization Settings", ui.p.text,
+                          () -> openSystem(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)), 8);
+                  ui.add(page, sysCard, 10);
+              }
+
+              // ==================== HELPERS & DIALOGS ====================
+              private interface IntCallback { void onPick(int minutes); }
+
+              private void pickTime(int currentMins, IntCallback cb) {
+                  new TimePickerDialog(this, (view, h, m) -> cb.onPick(h * 60 + m),
+                          currentMins / 60, currentMins % 60, true).show();
+              }
+
+              private void showBulkImportDialog() {
+                  EditText box = new EditText(this);
+                  box.setHint("Paste domains separated by new lines or commas\ne.g. reddit.com, tiktok.com");
+                  box.setMinLines(4);
+                  box.setGravity(Gravity.TOP | Gravity.START);
+                  box.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12));
+
+                  new AlertDialog.Builder(this)
+                          .setTitle("Bulk Add Websites")
+                          .setView(box)
+                          .setNegativeButton("Cancel", null)
+                          .setPositiveButton("Block All", (d, w) -> {
+                              String raw = box.getText().toString();
+                              int added = 0;
+                              for (String part : raw.split("[\\s,;]+")) {
+                                  String h = Store.normalizeDomain(part);
+                                  if (h != null && store.addCustomSite(h)) added++;
+                              }
+                              toast(added + (added == 1 ? " site added" : " sites added"));
+                              renderTab();
+                          }).show();
+              }
+
+              private void copyBlocklist() {
+                  Set<String> sites = store.getCustomSites();
+                  if (sites.isEmpty()) { toast("Your custom blocklist is empty"); return; }
+                  StringBuilder sb = new StringBuilder();
+                  for (String s : sites) {
+                      if (sb.length() > 0) sb.append('\n');
+                      sb.append(s);
+                  }
+                  ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                  if (cm != null) {
+                      cm.setPrimaryClip(ClipData.newPlainText("Focus Block Sites", sb.toString()));
+                      toast("Copied " + sites.size() + " sites to clipboard");
+                  }
+              }
+
+              private void mindfulGuard(String title, String message, Runnable onConfirm) {
+                  int delaySec = store.getPauseSeconds();
+                  boolean math = store.isMathChallengeEnabled();
+                  if (delaySec <= 0 && !math) {
+                      onConfirm.run();
+                      return;
+                  }
+
+                  AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                          .setTitle(title)
+                          .setMessage(message + "\n\nTake a breath. Is this really needed right now?")
+                          .setNegativeButton("Stay Focused", null);
+
+                  final EditText answerBox;
+                  final int expected;
+                  if (math) {
+                      Random rng = new Random();
+                      int a = 12 + rng.nextInt(15);
+                      int b = 4 + rng.nextInt(8);
+                      expected = a * b;
+                      answerBox = new EditText(this);
+                      answerBox.setInputType(InputType.TYPE_CLASS_NUMBER);
+                      answerBox.setHint("Solve: " + a + " \u00D7 " + b + " = ?");
+                      answerBox.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(12));
+                      builder.setView(answerBox);
+                  } else {
+                      answerBox = null;
+                      expected = 0;
+                  }
+
+                  builder.setPositiveButton("Continue", null);
+                  AlertDialog dialog = builder.show();
+                  Button go = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+
+                  final boolean[] timerDone = { delaySec <= 0 };
+                  if (!timerDone[0]) {
+                      go.setEnabled(false);
+                      CountDownTimer timer = new CountDownTimer(delaySec * 1000L, 1000L) {
+                          public void onTick(long ms) { go.setText("Wait " + (ms / 1000 + 1) + "s"); }
+                          public void onFinish() {
+                              timerDone[0] = true;
+                              go.setText("Continue");
+                              go.setEnabled(true);
+                          }
+                      }.start();
+                      dialog.setOnDismissListener(x -> timer.cancel());
+                  }
+
+                  go.setOnClickListener(v -> {
+                      if (!timerDone[0]) return;
+                      if (math && answerBox != null) {
+                          String typed = answerBox.getText().toString().trim();
+                          if (!String.valueOf(expected).equals(typed)) {
+                              toast("Incorrect answer — try again");
+                              return;
+                          }
+                      }
+                      dialog.dismiss();
+                      onConfirm.run();
+                  });
+              }
+
+              private void startVpn() {
+                  Intent ask = VpnService.prepare(this);
+                  if (ask != null) startActivityForResult(ask, 1);
+                  else onActivityResult(1, RESULT_OK, null);
+              }
+
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (req != 1 || res != RESULT_OK) {
+                      pendingLockMs = 0L;
+                      return;
+                  }
+                  if (pendingLockMs > 0L) {
+                      store.startFocusLock(pendingLockMs);
+                      pendingLockMs = 0L;
+                  }
+                  BlockService.on = true;
+                  startForegroundService(new Intent(this, BlockService.class));
+                  renderTab();
+              }
+
+              private void openSystem(String action) {
+                  try { startActivity(new Intent(action)); }
+                  catch (Exception e) { toast("Open this from your device Settings app"); }
+              }
+
+              private void toast(String msg) {
+                  Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FocusBlock-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
