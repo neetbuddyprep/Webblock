@@ -50,8 +50,8 @@ jobs:
                   applicationId 'com.devil.blocker'
                   minSdk 26
                   targetSdk 33
-                  versionCode 6
-                  versionName '5.0'
+                  versionCode 7
+                  versionName '5.1'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -388,6 +388,9 @@ jobs:
               public boolean isBlockReelsEnabled() { return prefs.getBoolean("guard_reels", false); }
               public void setBlockReelsEnabled(boolean on) { prefs.edit().putBoolean("guard_reels", on).apply(); }
 
+              public boolean isIgDmOnlyEnabled() { return prefs.getBoolean("guard_ig_dm_only", false); }
+              public void setIgDmOnlyEnabled(boolean on) { prefs.edit().putBoolean("guard_ig_dm_only", on).apply(); }
+
               public boolean isYtAdSkipEnabled() { return prefs.getBoolean("guard_yt_ads", false); }
               public void setYtAdSkipEnabled(boolean on) { prefs.edit().putBoolean("guard_yt_ads", on).apply(); }
 
@@ -697,6 +700,7 @@ jobs:
                       e.putString("dns_server", "94.140.14.15");
                       e.putBoolean("guard_shorts", true);
                       e.putBoolean("guard_reels", true);
+                      e.putBoolean("guard_ig_dm_only", true);
                       e.putBoolean("guard_yt_ads", true);
                       e.putBoolean("guard_apps", true);
                   } else if ("sleep".equals(id)) {
@@ -706,6 +710,7 @@ jobs:
                       e.putString("dns_server", "94.140.14.15");
                       e.putBoolean("guard_shorts", true);
                       e.putBoolean("guard_reels", true);
+                      e.putBoolean("guard_ig_dm_only", true);
                       e.putBoolean("guard_yt_ads", true);
                       e.putBoolean("guard_apps", true);
                   } else if ("light".equals(id)) {
@@ -715,6 +720,7 @@ jobs:
                       e.putString("dns_server", "94.140.14.14");
                       e.putBoolean("guard_shorts", false);
                       e.putBoolean("guard_reels", false);
+                      e.putBoolean("guard_ig_dm_only", false);
                       e.putBoolean("guard_yt_ads", true);
                       e.putBoolean("guard_apps", false);
                   }
@@ -1247,6 +1253,29 @@ jobs:
                   "com.instagram.android:id/clips_tab_container"
               };
 
+              private static final String[] IG_DM_SAFE_IDS = {
+                  "com.instagram.android:id/direct_thread_content_list",
+                  "com.instagram.android:id/row_thread_composer_edittext",
+                  "com.instagram.android:id/inbox_refreshable_thread_list_recyclerview",
+                  "com.instagram.android:id/direct_inbox_recycler_view",
+                  "com.instagram.android:id/direct_inbox_header",
+                  "com.instagram.android:id/action_bar_inbox_header"
+              };
+
+              private static final String[] IG_FEED_OR_EXPLORE_IDS = {
+                  "com.instagram.android:id/row_feed_profile_header",
+                  "com.instagram.android:id/row_feed_photo_imageview",
+                  "com.instagram.android:id/media_group",
+                  "com.instagram.android:id/sticky_header_list",
+                  "com.instagram.android:id/explore_action_bar",
+                  "com.instagram.android:id/search_bar_glyph"
+              };
+
+              private static final String[] IG_INBOX_BTN_IDS = {
+                  "com.instagram.android:id/action_bar_inbox_button",
+                  "com.instagram.android:id/direct_tab"
+              };
+
               @Override public void onCreate() {
                   super.onCreate();
                   store = new Store(this);
@@ -1320,9 +1349,22 @@ jobs:
                           }
                       } else if (IG_PKG.equals(pkg)) {
                           restoreAudioIfMuted();
-                          // 4. Instagram Reels Blocker
-                          if (blockingActive && store.isBlockReelsEnabled() && hasAnyId(root, IG_REELS_IDS)) {
-                              goBackThrottled(true);
+                          if (blockingActive) {
+                              // 4. Instagram DM-Only Mode (redirects Home/Explore/Reels straight to Messages)
+                              if (store.isIgDmOnlyEnabled()) {
+                                  if (!hasAnyId(root, IG_DM_SAFE_IDS)) {
+                                      boolean inReels = hasAnyId(root, IG_REELS_IDS);
+                                      boolean inFeed = hasAnyId(root, IG_FEED_OR_EXPLORE_IDS);
+                                      if (inReels || inFeed) {
+                                          if (!redirectToIgDms(root)) {
+                                              goBackThrottled(true);
+                                          }
+                                      }
+                                  }
+                              } else if (store.isBlockReelsEnabled() && hasAnyId(root, IG_REELS_IDS)) {
+                                  // 5. Instagram Reels-Only Blocker
+                                  goBackThrottled(true);
+                              }
                           }
                       } else {
                           restoreAudioIfMuted();
@@ -1421,6 +1463,24 @@ jobs:
               private boolean containsText(AccessibilityNodeInfo root, String needle) {
                   List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(needle);
                   return nodes != null && !nodes.isEmpty();
+              }
+
+              private boolean redirectToIgDms(AccessibilityNodeInfo root) {
+                  long now = System.currentTimeMillis();
+                  if (now - lastBackTime < 1400L) return true;
+                  for (String id : IG_INBOX_BTN_IDS) {
+                      List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+                      if (nodes != null) {
+                          for (AccessibilityNodeInfo n : nodes) {
+                              if (clickSelfOrParent(n)) {
+                                  lastBackTime = now;
+                                  store.recordShortBlocked();
+                                  return true;
+                              }
+                          }
+                      }
+                  }
+                  return false;
               }
 
               private boolean hasAnyId(AccessibilityNodeInfo root, String[] ids) {
@@ -3125,6 +3185,9 @@ jobs:
                   ui.add(smartCard, ui.divider(), 12);
                   addToggleRow(smartCard, "Block Instagram Reels", "Exits Reels feed automatically",
                           store.isBlockReelsEnabled(), ch -> store.setBlockReelsEnabled(ch), true);
+                  ui.add(smartCard, ui.divider(), 12);
+                  addToggleRow(smartCard, "Instagram DM-Only Mode", "Blocks Home feed, Explore & Reels; keeps Messages",
+                          store.isIgDmOnlyEnabled(), ch -> store.setIgDmOnlyEnabled(ch), true);
                   ui.add(smartCard, ui.divider(), 12);
                   addToggleRow(smartCard, "YouTube Ad Auto-Skip & Mute", "Mutes ads & taps Skip automatically",
                           store.isYtAdSkipEnabled(), ch -> store.setYtAdSkipEnabled(ch), true);
