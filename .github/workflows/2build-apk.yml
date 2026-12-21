@@ -50,8 +50,8 @@ jobs:
                   applicationId 'com.devil.blocker'
                   minSdk 26
                   targetSdk 33
-                  versionCode 7
-                  versionName '5.1'
+                  versionCode 8
+                  versionName '5.2'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -390,6 +390,15 @@ jobs:
 
               public boolean isIgDmOnlyEnabled() { return prefs.getBoolean("guard_ig_dm_only", false); }
               public void setIgDmOnlyEnabled(boolean on) { prefs.edit().putBoolean("guard_ig_dm_only", on).apply(); }
+
+              // Temporary pass for watching shared Reels / Shorts without forgetting to re-enable blocking
+              public long getSocialPassUntil() { return prefs.getLong("social_pass_until", 0L); }
+              public boolean isSocialPassActive() { return System.currentTimeMillis() < getSocialPassUntil(); }
+              public void startSocialPass(int minutes) {
+                  long until = System.currentTimeMillis() + (minutes * 60_000L);
+                  prefs.edit().putLong("social_pass_until", until).apply();
+              }
+              public void clearSocialPass() { prefs.edit().putLong("social_pass_until", 0L).apply(); }
 
               public boolean isYtAdSkipEnabled() { return prefs.getBoolean("guard_yt_ads", false); }
               public void setYtAdSkipEnabled(boolean on) { prefs.edit().putBoolean("guard_yt_ads", on).apply(); }
@@ -918,6 +927,14 @@ jobs:
 
               @Override public int onStartCommand(Intent intent, int flags, int id) {
                   if (store == null) store = new Store(this);
+                  if (intent != null && "PASS_5M".equals(intent.getAction())) {
+                      store.startSocialPass(5);
+                      try {
+                          NotificationManager nm = getSystemService(NotificationManager.class);
+                          if (nm != null) nm.notify(1, buildNotification());
+                      } catch (Exception ignored) { }
+                      return START_STICKY;
+                  }
                   if (intent != null && "STOP".equals(intent.getAction())) {
                       worker = null;
                       on = false;
@@ -955,11 +972,16 @@ jobs:
                           ? "Focus Lock Active"
                           : (store.isBlockingActiveNow() ? "Focus Block is ON" : "Focus Block (Outside Schedule)");
                   String text = today + " blocked today  -  DNS " + store.getDnsName();
+                  Intent passIntent = new Intent(this, BlockService.class).setAction("PASS_5M");
+                  PendingIntent passPi = PendingIntent.getService(this, 2, passIntent,
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  String passLabel = store.isSocialPassActive() ? "Pass Active (+5m)" : "5m Reel Pass";
                   return new Notification.Builder(this, "on")
                           .setSmallIcon(android.R.drawable.ic_lock_lock)
                           .setContentTitle(title)
                           .setContentText(text)
                           .setContentIntent(pi)
+                          .addAction(new Notification.Action.Builder(null, passLabel, passPi).build())
                           .setOngoing(true)
                           .build();
               }
@@ -1335,9 +1357,10 @@ jobs:
                       root = getRootInActiveWindow();
                       if (root == null) return;
 
+                      boolean passActive = store.isSocialPassActive();
                       if (YT_PKG.equals(pkg)) {
-                          // 2. YouTube Shorts Blocker
-                          if (blockingActive && store.isBlockShortsEnabled() && hasAnyId(root, YT_SHORTS_IDS)) {
+                          // 2. YouTube Shorts Blocker (paused during temporary Reel/Short Pass)
+                          if (blockingActive && !passActive && store.isBlockShortsEnabled() && hasAnyId(root, YT_SHORTS_IDS)) {
                               goBackThrottled(true);
                               return;
                           }
@@ -1349,7 +1372,7 @@ jobs:
                           }
                       } else if (IG_PKG.equals(pkg)) {
                           restoreAudioIfMuted();
-                          if (blockingActive) {
+                          if (blockingActive && !passActive) {
                               // 4. Instagram DM-Only Mode (redirects Home/Explore/Reels straight to Messages)
                               if (store.isIgDmOnlyEnabled()) {
                                   if (!hasAnyId(root, IG_DM_SAFE_IDS)) {
@@ -2398,6 +2421,44 @@ jobs:
                       ui.add(focusCard, presets, 14);
                   }
                   ui.add(page, focusCard, 10);
+
+                  // Temporary Shared Reel / Short Pass (great for links from WhatsApp/DMs)
+                  ui.add(page, ui.sectionLabel("Shared Reel / Short Pass"), 22);
+                  LinearLayout passCard = ui.card();
+                  if (store.isSocialPassActive()) {
+                      LinearLayout pr = ui.row();
+                      pr.addView(ui.text("Reels & Shorts temporarily open", 14.5f, ui.p.green, true),
+                              new LinearLayout.LayoutParams(0, -2, 1f));
+                      pr.addView(ui.text(formatRemaining(store.getSocialPassUntil() - System.currentTimeMillis()),
+                              14.5f, ui.p.text, true));
+                      passCard.addView(pr);
+                      ui.add(passCard, ui.text("Guards auto-resume when timer hits 00:00. All websites & ads stay blocked.",
+                              12, ui.p.muted, false), 4);
+                      ui.add(passCard, ui.outlineButton("End Pass Now", ui.p.red, () -> {
+                          store.clearSocialPass();
+                          toast("Reels, Shorts & DM-Only re-enabled");
+                          renderTab();
+                      }), 10);
+                  } else {
+                      passCard.addView(ui.text("Watch a link sent in WhatsApp or DMs", 14.5f, ui.p.text, true));
+                      ui.add(passCard, ui.text("Temporarily pauses Shorts, Reels & DM-Only, then re-locks automatically.",
+                              12, ui.p.muted, false), 3);
+                      LinearLayout passRow = ui.row();
+                      int[] pMins = {2, 5, 10};
+                      for (int i = 0; i < pMins.length; i++) {
+                          final int pm = pMins[i];
+                          TextView pb = ui.outlineButton(pm + "m Pass", ui.p.accent, () -> {
+                              store.startSocialPass(pm);
+                              toast(pm + "m Reel/Short pass active");
+                              renderTab();
+                          });
+                          LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
+                          if (i > 0) plp.leftMargin = ui.dp(8);
+                          passRow.addView(pb, plp);
+                      }
+                      ui.add(passCard, passRow, 10);
+                  }
+                  ui.add(page, passCard, 10);
 
                   // Pomodoro Focus Cycle
                   ui.add(page, ui.sectionLabel("Pomodoro Cycle"), 22);
