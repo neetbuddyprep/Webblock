@@ -52,8 +52,8 @@ jobs:
                   applicationId 'com.devil.blocker'
                   minSdk 26
                   targetSdk 33
-                  versionCode 9
-                  versionName '5.3'
+                  versionCode 11
+                  versionName '5.5'
               }
               signingConfigs {
                   persistent {
@@ -328,9 +328,9 @@ jobs:
               );
 
               public static final String[][] DNS_OPTIONS = new String[][]{
-                  {"94.140.14.15", "AdGuard Family", "Blocks ads, trackers & adult sites"},
-                  {"94.140.14.14", "AdGuard DNS", "Blocks ads & trackers automatically"},
-                  {"185.228.168.168", "CleanBrowsing Adult", "Blocks adult content & malware"},
+                  {"94.140.14.14", "AdGuard DNS", "Blocks ads & trackers (keeps YT comments)"},
+                  {"94.140.14.15", "AdGuard Family", "Ads + adult (hides YT comments via SafeMode)"},
+                  {"185.228.168.168", "CleanBrowsing Adult", "Adult filter (may hide YT comments)"},
                   {"1.1.1.1", "Cloudflare", "Fast & privacy-first DNS"},
                   {"8.8.8.8", "Google DNS", "Reliable global resolver"},
                   {"9.9.9.9", "Quad9", "Security & malware protection"}
@@ -522,13 +522,26 @@ jobs:
               public void setIgDmOnlyEnabled(boolean on) { prefs.edit().putBoolean("guard_ig_dm_only", on).apply(); }
 
               // Temporary pass for watching shared Reels / Shorts without forgetting to re-enable blocking
-              public long getSocialPassUntil() { return prefs.getLong("social_pass_until", 0L); }
+              private static volatile long socialPassUntilMem = -1L;
+
+              public long getSocialPassUntil() {
+                  if (socialPassUntilMem < 0L) {
+                      socialPassUntilMem = prefs.getLong("social_pass_until", 0L);
+                  }
+                  return socialPassUntilMem;
+              }
               public boolean isSocialPassActive() { return System.currentTimeMillis() < getSocialPassUntil(); }
               public void startSocialPass(int minutes) {
                   long until = System.currentTimeMillis() + (minutes * 60_000L);
-                  prefs.edit().putLong("social_pass_until", until).apply();
+                  socialPassUntilMem = until;
+                  prefs.edit().putLong("social_pass_until", until).commit();
+                  bump();
               }
-              public void clearSocialPass() { prefs.edit().putLong("social_pass_until", 0L).apply(); }
+              public void clearSocialPass() {
+                  socialPassUntilMem = 0L;
+                  prefs.edit().putLong("social_pass_until", 0L).commit();
+                  bump();
+              }
 
               public boolean isYtAdSkipEnabled() { return prefs.getBoolean("guard_yt_ads", false); }
               public void setYtAdSkipEnabled(boolean on) { prefs.edit().putBoolean("guard_yt_ads", on).apply(); }
@@ -836,7 +849,7 @@ jobs:
                       // Deep Study: block social/video/gaming/ads/adult/gambling + Shorts + Reels + YT Ads
                       Set<String> packs = new HashSet<>(Arrays.asList("ads", "adult", "gambling", "social", "gaming", "news"));
                       e.putStringSet("enabled_packs", packs);
-                      e.putString("dns_server", "94.140.14.15");
+                      e.putString("dns_server", "94.140.14.14");
                       e.putBoolean("guard_shorts", true);
                       e.putBoolean("guard_reels", true);
                       e.putBoolean("guard_ig_dm_only", true);
@@ -1063,6 +1076,10 @@ jobs:
                           NotificationManager nm = getSystemService(NotificationManager.class);
                           if (nm != null) nm.notify(1, buildNotification());
                       } catch (Exception ignored) { }
+                      new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                          android.widget.Toast.makeText(getApplicationContext(),
+                              "5m Reel/Short Pass active", android.widget.Toast.LENGTH_SHORT).show()
+                      );
                       return START_STICKY;
                   }
                   if (intent != null && "STOP".equals(intent.getAction())) {
@@ -1376,6 +1393,19 @@ jobs:
               private long lastSkipTime = 0L;
               private boolean adMuted = false;
               private int savedVolume = -1;
+              private long lastAdSeenTime = 0L;
+              private final Map<String, long[]> usageCache = new HashMap<>(); // pkg -> {timestamp, minutes}
+
+              private int getCachedUsageMinutes(String pkg) {
+                  long now = System.currentTimeMillis();
+                  long[] entry = usageCache.get(pkg);
+                  if (entry != null && (now - entry[0]) < 10_000L) {
+                      return (int) entry[1];
+                  }
+                  int mins = Store.getTodayAppUsageMinutes(this, pkg);
+                  usageCache.put(pkg, new long[]{now, mins});
+                  return mins;
+              }
 
               private static final String YT_PKG = "com.google.android.youtube";
               private static final String IG_PKG = "com.instagram.android";
@@ -1383,14 +1413,19 @@ jobs:
               private static final String[] YT_SKIP_IDS = {
                   "com.google.android.youtube:id/skip_ad_button",
                   "com.google.android.youtube:id/modern_skip_ad_button",
-                  "com.google.android.youtube:id/skip_ad_button_text"
+                  "com.google.android.youtube:id/skip_ad_button_text",
+                  "com.google.android.youtube:id/skip_button",
+                  "com.google.android.youtube:id/player_ad_skip_button"
               };
 
               private static final String[] YT_AD_INDICATOR_IDS = {
                   "com.google.android.youtube:id/ad_progress_text",
                   "com.google.android.youtube:id/ad_countdown",
                   "com.google.android.youtube:id/player_learn_more_button",
-                  "com.google.android.youtube:id/ad_badge"
+                  "com.google.android.youtube:id/ad_badge",
+                  "com.google.android.youtube:id/modern_ad_badge",
+                  "com.google.android.youtube:id/ad_info_overlay",
+                  "com.google.android.youtube:id/ad_attribution"
               };
 
               private static final String[] YT_SHORTS_IDS = {
@@ -1463,8 +1498,11 @@ jobs:
                   boolean blockingActive = store.isBlockingActiveNow();
                   int type = event.getEventType();
 
+                  boolean passActiveEarly = store.isSocialPassActive();
+                  boolean skipAppBlockForPass = passActiveEarly && (YT_PKG.equals(pkg) || IG_PKG.equals(pkg));
+
                   // 1. Full App Blocker + Daily Time Quotas
-                  if (blockingActive && store.isAppBlockerEnabled()
+                  if (blockingActive && !skipAppBlockForPass && store.isAppBlockerEnabled()
                           && (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                               || type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)) {
                       if (store.isAppBlocked(pkg)) {
@@ -1473,7 +1511,7 @@ jobs:
                       }
                       int quota = store.getAppQuota(pkg);
                       if (quota > 0) {
-                          int used = Store.getTodayAppUsageMinutes(this, pkg);
+                          int used = getCachedUsageMinutes(pkg);
                           if (used >= quota) {
                               launchShield(pkg, "Daily Limit Reached", used, quota);
                               return;
@@ -1556,50 +1594,61 @@ jobs:
               }
 
               private void handleYouTubeAds(AccessibilityNodeInfo root) {
+                  long now = System.currentTimeMillis();
                   boolean clickedSkip = false;
-                  for (String id : YT_SKIP_IDS) {
-                      List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
-                      if (nodes != null) {
-                          for (AccessibilityNodeInfo n : nodes) {
-                              if (clickSelfOrParent(n)) {
-                                  clickedSkip = true;
-                                  break;
-                              }
-                          }
-                      }
-                      if (clickedSkip) break;
-                  }
-                  if (!clickedSkip) {
-                      for (String label : new String[]{"Skip ad", "Skip ads", "Skip"}) {
-                          List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(label);
+                  if (now - lastSkipTime > 900L) {
+                      for (String id : YT_SKIP_IDS) {
+                          List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
                           if (nodes != null) {
                               for (AccessibilityNodeInfo n : nodes) {
-                                  CharSequence t = n.getText();
-                                  if (t != null && t.toString().trim().equalsIgnoreCase(label)) {
-                                      if (clickSelfOrParent(n)) {
-                                          clickedSkip = true;
-                                          break;
-                                      }
+                                  if (clickSelfOrParent(n)) {
+                                      clickedSkip = true;
+                                      break;
                                   }
                               }
                           }
                           if (clickedSkip) break;
                       }
+                      if (!clickedSkip) {
+                          for (String label : new String[]{"Skip ad", "Skip ads", "Skip"}) {
+                              List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(label);
+                              if (nodes != null) {
+                                  for (AccessibilityNodeInfo n : nodes) {
+                                      CharSequence t = n.getText();
+                                      CharSequence cd = n.getContentDescription();
+                                      String ts = t != null ? t.toString().trim() : "";
+                                      String cds = cd != null ? cd.toString().trim() : "";
+                                      if (ts.equalsIgnoreCase(label) || cds.equalsIgnoreCase(label)) {
+                                          if (clickSelfOrParent(n)) {
+                                              clickedSkip = true;
+                                              break;
+                                          }
+                                      }
+                                  }
+                              }
+                              if (clickedSkip) break;
+                          }
+                      }
                   }
 
                   if (clickedSkip) {
-                      long now = System.currentTimeMillis();
-                      if (now - lastSkipTime > 1500L) {
-                          lastSkipTime = now;
-                          store.recordAdSkipped();
-                      }
+                      lastSkipTime = now;
+                      lastAdSeenTime = 0L;
+                      store.recordAdSkipped();
                       restoreAudioIfMuted();
                       return;
                   }
 
-                  boolean adPlaying = hasAnyId(root, YT_AD_INDICATOR_IDS);
-                  if (adPlaying) muteAudioForAd();
-                  else restoreAudioIfMuted();
+                  boolean adPlaying = hasAnyId(root, YT_AD_INDICATOR_IDS)
+                          || containsText(root, "Sponsored")
+                          || containsText(root, "Visit advertiser")
+                          || containsText(root, "Skip in ");
+                  if (adPlaying) {
+                      lastAdSeenTime = now;
+                      muteAudioForAd();
+                  } else if (adMuted && (now - lastAdSeenTime > 2500L)) {
+                      restoreAudioIfMuted();
+                  }
               }
 
               private boolean clickSelfOrParent(AccessibilityNodeInfo node) {
@@ -1808,7 +1857,9 @@ jobs:
           import android.content.Context;
           import android.content.res.ColorStateList;
           import android.graphics.*;
+          import android.graphics.drawable.Drawable;
           import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.RippleDrawable;
           import android.view.*;
           import android.widget.*;
 
@@ -1929,12 +1980,18 @@ jobs:
                   return t;
               }
 
+              public Drawable ripple(Drawable base) {
+                  int rColor = p.light ? 0x1F0F172A : 0x2AFFFFFF;
+                  return new RippleDrawable(ColorStateList.valueOf(rColor), base, base);
+              }
+
               public TextView primaryButton(String label, int bgColor, int textColor, Runnable onClick) {
                   TextView b = text(label, 14.5f, textColor, true);
                   b.setGravity(Gravity.CENTER);
-                  b.setBackground(rounded(bgColor, 14));
+                  b.setBackground(ripple(rounded(bgColor, 14)));
                   b.setPadding(dp(18), dp(14), dp(18), dp(14));
                   b.setClickable(true);
+                  b.setFocusable(true);
                   b.setOnClickListener(v -> onClick.run());
                   return b;
               }
@@ -1942,9 +1999,10 @@ jobs:
               public TextView outlineButton(String label, int textColor, Runnable onClick) {
                   TextView b = text(label, 13.5f, textColor, true);
                   b.setGravity(Gravity.CENTER);
-                  b.setBackground(bordered(p.cardAlt, p.border, 12));
+                  b.setBackground(ripple(bordered(p.cardAlt, p.border, 12)));
                   b.setPadding(dp(14), dp(11), dp(14), dp(11));
                   b.setClickable(true);
+                  b.setFocusable(true);
                   b.setOnClickListener(v -> onClick.run());
                   return b;
               }
@@ -2255,7 +2313,14 @@ jobs:
               private TextView liveBlockedToday;
               private TextView liveLockRemaining;
               private UiKit.BarView liveLockBar;
+              private TextView livePassRemaining;
+              private TextView livePomoRemaining;
               private boolean lastLockState = false;
+              private boolean lastPassState = false;
+              private boolean lastPomoState = false;
+              private boolean lastPomoBreak = false;
+              private ScrollView currentScroll;
+              private boolean appsLoading = false;
 
               private static class AppEntry {
                   final String pkg;
@@ -2333,7 +2398,7 @@ jobs:
                       LinearLayout item = ui.col();
                       item.setGravity(Gravity.CENTER);
                       item.setPadding(ui.dp(4), ui.dp(6), ui.dp(4), ui.dp(6));
-                      if (active) item.setBackground(ui.rounded(ui.p.accentSoft, 12));
+                      item.setBackground(ui.ripple(ui.rounded(active ? ui.p.accentSoft : 0x00000000, 12)));
 
                       TextView ico = ui.text(tabs[i][0], 17, active ? ui.p.accent : ui.p.muted, active);
                       ico.setGravity(Gravity.CENTER);
@@ -2345,7 +2410,7 @@ jobs:
                           if (currentTab != idx) {
                               currentTab = idx;
                               renderNav();
-                              renderTab();
+                              renderTab(true);
                           }
                       });
                       navBar.addView(item, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -2353,26 +2418,49 @@ jobs:
               }
 
               private void renderTab() {
+                  renderTab(false);
+              }
+
+              private void renderTab(boolean animate) {
+                  int savedScrollY = (currentScroll != null && !animate) ? currentScroll.getScrollY() : 0;
                   liveSessionLabel = null;
                   liveBlockedToday = null;
                   liveLockRemaining = null;
                   liveLockBar = null;
+                  livePassRemaining = null;
+                  livePomoRemaining = null;
                   contentHost.removeAllViews();
 
                   ScrollView scroll = new ScrollView(this);
                   scroll.setFillViewport(true);
                   scroll.setBackgroundColor(ui.p.bg);
+                  scroll.setVerticalScrollBarEnabled(false);
 
+                  FrameLayout centerWrap = new FrameLayout(this);
                   LinearLayout page = ui.col();
                   page.setPadding(ui.dp(18), ui.dp(20), ui.dp(18), ui.dp(28));
+
+                  int screenW = getResources().getDisplayMetrics().widthPixels;
+                  int maxW = ui.dp(720);
+                  FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+                          Math.min(screenW, maxW), -2, Gravity.CENTER_HORIZONTAL);
+                  centerWrap.addView(page, plp);
 
                   if (currentTab == 0) buildHome(page);
                   else if (currentTab == 1) buildBlocklist(page);
                   else if (currentTab == 2) buildActivity(page);
                   else buildSettings(page);
 
-                  scroll.addView(page);
+                  scroll.addView(centerWrap);
+                  currentScroll = scroll;
                   contentHost.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+
+                  if (animate) {
+                      scroll.setAlpha(0f);
+                      scroll.animate().alpha(1f).setDuration(140L).start();
+                  } else if (savedScrollY > 0) {
+                      scroll.post(() -> scroll.scrollTo(0, savedScrollY));
+                  }
               }
 
               // ==================== TAB 0: HOME ====================
@@ -2555,12 +2643,14 @@ jobs:
                   // Temporary Shared Reel / Short Pass (great for links from WhatsApp/DMs)
                   ui.add(page, ui.sectionLabel("Shared Reel / Short Pass"), 22);
                   LinearLayout passCard = ui.card();
-                  if (store.isSocialPassActive()) {
+                  lastPassState = store.isSocialPassActive();
+                  if (lastPassState) {
                       LinearLayout pr = ui.row();
                       pr.addView(ui.text("Reels & Shorts temporarily open", 14.5f, ui.p.green, true),
                               new LinearLayout.LayoutParams(0, -2, 1f));
-                      pr.addView(ui.text(formatRemaining(store.getSocialPassUntil() - System.currentTimeMillis()),
-                              14.5f, ui.p.text, true));
+                      livePassRemaining = ui.text(formatRemaining(store.getSocialPassUntil() - System.currentTimeMillis()),
+                              14.5f, ui.p.text, true);
+                      pr.addView(livePassRemaining);
                       passCard.addView(pr);
                       ui.add(passCard, ui.text("Guards auto-resume when timer hits 00:00. All websites & ads stay blocked.",
                               12, ui.p.muted, false), 4);
@@ -2593,15 +2683,18 @@ jobs:
                   // Pomodoro Focus Cycle
                   ui.add(page, ui.sectionLabel("Pomodoro Cycle"), 22);
                   LinearLayout pomoCard = ui.card();
-                  if (store.isPomodoroRunning()) {
+                  lastPomoState = store.isPomodoroRunning();
+                  if (lastPomoState) {
                       store.tickPomodoro();
                       boolean brk = store.isPomoBreakPhase();
+                      lastPomoBreak = brk;
                       LinearLayout pr = ui.row();
                       pr.addView(ui.text((brk ? "Break" : "Focus") + "  -  Round " + store.getPomoRound(),
                               15, brk ? ui.p.green : ui.p.accent, true),
                               new LinearLayout.LayoutParams(0, -2, 1f));
-                      pr.addView(ui.text(formatRemaining(store.getPomoPhaseEnd() - System.currentTimeMillis()),
-                              15, ui.p.text, true));
+                      livePomoRemaining = ui.text(formatRemaining(store.getPomoPhaseEnd() - System.currentTimeMillis()),
+                              15, ui.p.text, true);
+                      pr.addView(livePomoRemaining);
                       pomoCard.addView(pr);
                       ui.add(pomoCard, ui.text(brk ? "Sites & apps temporarily relaxed." : "Full blocking active until break.",
                               12.5f, ui.p.muted, false), 4);
@@ -2684,12 +2777,26 @@ jobs:
 
               private void updateHomeLive() {
                   boolean locked = store.isFocusLocked();
-                  if (locked != lastLockState) { renderTab(); return; }
+                  boolean passOn = store.isSocialPassActive();
+                  boolean pomoOn = store.isPomodoroRunning();
+                  if (pomoOn) store.tickPomodoro();
+                  boolean pomoBrk = pomoOn && store.isPomoBreakPhase();
+                  if (locked != lastLockState || passOn != lastPassState
+                          || pomoOn != lastPomoState || pomoBrk != lastPomoBreak) {
+                      renderTab(false);
+                      return;
+                  }
                   if (liveSessionLabel != null) liveSessionLabel.setText(sessionSubtitle());
                   if (liveBlockedToday != null) liveBlockedToday.setText(String.valueOf(store.getTodayBlocked()));
                   if (locked && liveLockRemaining != null) {
                       liveLockRemaining.setText(formatRemaining(store.getFocusLockUntil() - System.currentTimeMillis()));
                       updateLockProgress();
+                  }
+                  if (passOn && livePassRemaining != null) {
+                      livePassRemaining.setText(formatRemaining(store.getSocialPassUntil() - System.currentTimeMillis()));
+                  }
+                  if (pomoOn && livePomoRemaining != null) {
+                      livePomoRemaining.setText(formatRemaining(store.getPomoPhaseEnd() - System.currentTimeMillis()));
                   }
               }
 
@@ -3040,7 +3147,24 @@ jobs:
 
               private void populateAppsList(LinearLayout container) {
                   container.removeAllViews();
-                  List<AppEntry> apps = loadLaunchableApps();
+                  if (cachedApps == null) {
+                      LinearLayout loading = ui.card();
+                      loading.setGravity(Gravity.CENTER_HORIZONTAL);
+                      loading.addView(ui.text("Loading apps...", 14, ui.p.muted, false));
+                      ui.add(container, loading, 10);
+                      if (!appsLoading) {
+                          appsLoading = true;
+                          new Thread(() -> {
+                              loadLaunchableApps();
+                              runOnUiThread(() -> {
+                                  appsLoading = false;
+                                  if (currentTab == 1 && blockSubTab == 2) populateAppsList(container);
+                              });
+                          }).start();
+                      }
+                      return;
+                  }
+                  List<AppEntry> apps = cachedApps;
                   boolean hasUsage = Store.hasUsageAccess(this);
                   int shown = 0;
                   for (AppEntry app : apps) {
