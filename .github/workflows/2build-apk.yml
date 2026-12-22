@@ -52,8 +52,8 @@ jobs:
                   applicationId 'com.devil.blocker'
                   minSdk 26
                   targetSdk 33
-                  versionCode 12
-                  versionName '5.6'
+                  versionCode 14
+                  versionName '5.8'
               }
               signingConfigs {
                   persistent {
@@ -1425,11 +1425,7 @@ jobs:
               private static final String[] YT_AD_INDICATOR_IDS = {
                   "com.google.android.youtube:id/ad_progress_text",
                   "com.google.android.youtube:id/ad_countdown",
-                  "com.google.android.youtube:id/player_learn_more_button",
-                  "com.google.android.youtube:id/ad_badge",
-                  "com.google.android.youtube:id/modern_ad_badge",
-                  "com.google.android.youtube:id/ad_info_overlay",
-                  "com.google.android.youtube:id/ad_attribution"
+                  "com.google.android.youtube:id/ad_info_overlay"
               };
 
               private static final String[] YT_SHORTS_IDS = {
@@ -1705,14 +1701,12 @@ jobs:
                   }
 
                   boolean adPlaying = hasAnyId(root, YT_AD_INDICATOR_IDS)
-                          || containsText(root, "Sponsored")
-                          || containsText(root, "Visit advertiser")
                           || containsText(root, "Skip in ");
                   if (adPlaying) {
                       lastAdSeenTime = now;
                       muteAudioForAd();
                   } else {
-                      if (adMuted && (now - lastAdSeenTime > 2500L)) {
+                      if (adMuted && (now - lastAdSeenTime > 1200L)) {
                           restoreAudioIfMuted();
                           if (wasFullscreenBeforeAd) {
                               pendingReenterFullscreenUntil = now + 5000L;
@@ -1768,12 +1762,24 @@ jobs:
                   return false;
               }
 
+              private long muteCooldownUntil = 0L;
+
               private void muteAudioForAd() {
-                  if (adMuted) return;
+                  long now = System.currentTimeMillis();
+                  if (now < muteCooldownUntil) return;
                   try {
                       AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
                       if (am == null) return;
                       int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                      if (adMuted) {
+                          // User manually turned volume back up - respect it and back off for 15s
+                          if (cur > 0) {
+                              adMuted = false;
+                              savedVolume = -1;
+                              muteCooldownUntil = now + 15000L;
+                          }
+                          return;
+                      }
                       if (cur > 0) {
                           savedVolume = cur;
                           am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
@@ -3916,15 +3922,24 @@ jobs:
               }
           }
           EOF
-      - name: Restore persistent keystore (for in-place updates)
+      - name: Cache signing keystore across builds
+        id: ks_cache
+        uses: actions/cache@v4
+        with:
+          path: focusblock.jks
+          key: focusblock-signing-keystore-v1
+      - name: Restore or create persistent keystore (for in-place updates)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > focusblock.jks
-            echo "Persistent keystore restored — APK will update in-place without uninstalling."
+            echo "Restored permanent keystore from KEYSTORE_BASE64 secret."
+          elif [ -f focusblock.jks ]; then
+            echo "Reusing cached keystore - APK will update in-place without uninstalling."
           else
-            echo "No KEYSTORE_BASE64 secret found — falling back to temporary debug keystore."
+            keytool -genkey -v -keystore focusblock.jks -alias focusblock -keyalg RSA -keysize 2048 -validity 10000 -storepass focusblock123 -keypass focusblock123 -dname "CN=FocusBlock"
+            echo "Generated and cached a new persistent keystore automatically."
           fi
       - name: Build APK
         env:
