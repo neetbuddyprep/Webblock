@@ -21,6 +21,7 @@ jobs:
           mkdir -p app/src/main/res/mipmap-anydpi-v26
           mkdir -p app/src/main/res/drawable-nodpi
           mkdir -p app/src/main/res/mipmap-xxxhdpi
+          mkdir -p app/src/main/res/layout
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -54,8 +55,8 @@ jobs:
                   applicationId 'com.devil.blocker'
                   minSdk 26
                   targetSdk 33
-                  versionCode 16
-                  versionName '6.0'
+                  versionCode 17
+                  versionName '6.1'
               }
               signingConfigs {
                   persistent {
@@ -357,6 +358,127 @@ jobs:
           </adaptive-icon>
           EOF
 
+          cat > app/src/main/res/drawable/widget_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+            <solid android:color="#121721"/>
+            <corners android:radius="18dp"/>
+            <stroke android:width="1dp" android:color="#232C3D"/>
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/widget_btn_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+            <solid android:color="#1A2130"/>
+            <corners android:radius="12dp"/>
+            <stroke android:width="1dp" android:color="#2A3548"/>
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/widget_btn_accent.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+            <solid android:color="#265B7CFA"/>
+            <corners android:radius="12dp"/>
+          </shape>
+          EOF
+
+          cat > app/src/main/res/layout/focus_widget.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/widget_root"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:background="@drawable/widget_bg"
+              android:orientation="vertical"
+              android:padding="14dp">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+              <TextView
+                  android:id="@+id/widget_title"
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:layout_weight="1"
+                  android:text="Focus Block"
+                  android:textColor="#F3F6FC"
+                  android:textSize="15sp"
+                  android:textStyle="bold"/>
+              <TextView
+                  android:id="@+id/widget_status"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="OFF"
+                  android:textColor="#EF4444"
+                  android:textSize="12sp"
+                  android:textStyle="bold"/>
+            </LinearLayout>
+            <TextView
+                android:id="@+id/widget_subtitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="0 blocked today"
+                android:textColor="#8893A7"
+                android:textSize="12sp"/>
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+              <TextView
+                  android:id="@+id/widget_btn_toggle"
+                  android:layout_width="0dp"
+                  android:layout_height="36dp"
+                  android:layout_weight="1"
+                  android:background="@drawable/widget_btn_accent"
+                  android:gravity="center"
+                  android:text="Start"
+                  android:textColor="#5B7CFA"
+                  android:textSize="12sp"
+                  android:textStyle="bold"/>
+              <TextView
+                  android:id="@+id/widget_btn_pass"
+                  android:layout_width="0dp"
+                  android:layout_height="36dp"
+                  android:layout_marginStart="6dp"
+                  android:layout_weight="1"
+                  android:background="@drawable/widget_btn_bg"
+                  android:gravity="center"
+                  android:text="5m Pass"
+                  android:textColor="#F3F6FC"
+                  android:textSize="12sp"
+                  android:textStyle="bold"/>
+              <TextView
+                  android:id="@+id/widget_btn_open"
+                  android:layout_width="0dp"
+                  android:layout_height="36dp"
+                  android:layout_marginStart="6dp"
+                  android:layout_weight="1"
+                  android:background="@drawable/widget_btn_bg"
+                  android:gravity="center"
+                  android:text="Open"
+                  android:textColor="#8893A7"
+                  android:textSize="12sp"
+                  android:textStyle="bold"/>
+            </LinearLayout>
+          </LinearLayout>
+          EOF
+
+          cat > app/src/main/res/xml/focus_widget_info.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:initialLayout="@layout/focus_widget"
+              android:minWidth="250dp"
+              android:minHeight="84dp"
+              android:resizeMode="horizontal"
+              android:updatePeriodMillis="1800000"
+              android:widgetCategory="home_screen"/>
+          EOF
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET"/>
@@ -398,11 +520,27 @@ jobs:
                   <action android:name="android.service.quicksettings.action.QS_TILE"/>
                 </intent-filter>
               </service>
+              <activity android:name=".PassPromptActivity" android:exported="false"
+                  android:launchMode="singleTop"
+                  android:excludeFromRecents="true"
+                  android:taskAffinity=""
+                  android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
               <receiver android:name=".BootReceiver" android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.BOOT_COMPLETED"/>
                   <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
                 </intent-filter>
+              </receiver>
+              <receiver android:name=".FocusWidgetProvider" android:exported="true"
+                  android:label="Focus Block">
+                <intent-filter>
+                  <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+                  <action android:name="com.devil.blocker.WIDGET_TOGGLE"/>
+                  <action android:name="com.devil.blocker.WIDGET_PASS_5M"/>
+                </intent-filter>
+                <meta-data
+                    android:name="android.appwidget.provider"
+                    android:resource="@xml/focus_widget_info"/>
               </receiver>
             </application>
           </manifest>
@@ -1225,16 +1363,26 @@ jobs:
 
               @Override public int onStartCommand(Intent intent, int flags, int id) {
                   if (store == null) store = new Store(this);
-                  if (intent != null && "PASS_5M".equals(intent.getAction())) {
-                      store.startSocialPass(5);
+                  if (intent != null && ("PASS_5M".equals(intent.getAction())
+                          || "PASS_10M".equals(intent.getAction())
+                          || "END_PASS".equals(intent.getAction())
+                          || "REFRESH_NOTIF".equals(intent.getAction()))) {
+                      String act = intent.getAction();
+                      String toastMsg = null;
+                      if ("PASS_5M".equals(act)) { store.startSocialPass(5); toastMsg = "5m Reel/Short Pass active"; }
+                      else if ("PASS_10M".equals(act)) { store.startSocialPass(10); toastMsg = "10m Reel/Short Pass active"; }
+                      else if ("END_PASS".equals(act)) { store.clearSocialPass(); toastMsg = "Pass ended - guards active"; }
                       try {
                           NotificationManager nm = getSystemService(NotificationManager.class);
                           if (nm != null) nm.notify(1, buildNotification());
                       } catch (Exception ignored) { }
-                      new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
-                          android.widget.Toast.makeText(getApplicationContext(),
-                              "5m Reel/Short Pass active", android.widget.Toast.LENGTH_SHORT).show()
-                      );
+                      FocusWidgetProvider.updateAll(this);
+                      if (toastMsg != null) {
+                          final String msg = toastMsg;
+                          new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                              android.widget.Toast.makeText(getApplicationContext(), msg, android.widget.Toast.LENGTH_SHORT).show()
+                          );
+                      }
                       return START_STICKY;
                   }
                   if (intent != null && "STOP".equals(intent.getAction())) {
@@ -1242,6 +1390,7 @@ jobs:
                       on = false;
                       store.setSessionStart(0L);
                       store.setWasProtectionOn(false);
+                      FocusWidgetProvider.updateAll(this);
                       stopForeground(true);
                       stopSelf();
                       return START_NOT_STICKY;
@@ -1249,6 +1398,7 @@ jobs:
                   on = true;
                   store.setWasProtectionOn(true);
                   store.recordDailyStreakCheck();
+                  FocusWidgetProvider.updateAll(this);
                   if (store.getSessionStart() == 0L) {
                       store.setSessionStart(System.currentTimeMillis());
                   }
@@ -1274,18 +1424,28 @@ jobs:
                           ? "Focus Lock Active"
                           : (store.isBlockingActiveNow() ? "Focus Block is ON" : "Focus Block (Outside Schedule)");
                   String text = today + " blocked today  -  DNS " + store.getDnsName();
-                  Intent passIntent = new Intent(this, BlockService.class).setAction("PASS_5M");
-                  PendingIntent passPi = PendingIntent.getService(this, 2, passIntent,
-                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-                  String passLabel = store.isSocialPassActive() ? "Pass Active (+5m)" : "5m Reel Pass";
-                  return new Notification.Builder(this, "on")
+                  Notification.Builder nb = new Notification.Builder(this, "on")
                           .setSmallIcon(R.drawable.ic_stat_shield)
-                          .setContentTitle(title)
-                          .setContentText(text)
+                          .setContentTitle(store.isSocialPassActive() ? "Reel/Short Pass Active" : title)
+                          .setContentText(store.isSocialPassActive() ? "Tap End Pass to re-lock early" : text)
                           .setContentIntent(pi)
-                          .addAction(new Notification.Action.Builder(null, passLabel, passPi).build())
-                          .setOngoing(true)
-                          .build();
+                          .setOngoing(true);
+                  if (store.isSocialPassActive()) {
+                      Intent endI = new Intent(this, BlockService.class).setAction("END_PASS");
+                      PendingIntent endPi = PendingIntent.getService(this, 4, endI,
+                              PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                      nb.addAction(new Notification.Action.Builder(null, "End Pass", endPi).build());
+                  } else {
+                      Intent p5 = new Intent(this, BlockService.class).setAction("PASS_5M");
+                      PendingIntent p5Pi = PendingIntent.getService(this, 2, p5,
+                              PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                      Intent p10 = new Intent(this, BlockService.class).setAction("PASS_10M");
+                      PendingIntent p10Pi = PendingIntent.getService(this, 3, p10,
+                              PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                      nb.addAction(new Notification.Action.Builder(null, "5m Pass", p5Pi).build());
+                      nb.addAction(new Notification.Action.Builder(null, "10m Pass", p10Pi).build());
+                  }
+                  return nb.build();
               }
 
               private void maybeUpdateNotification() {
@@ -1546,6 +1706,7 @@ jobs:
               private long lastShieldTime = 0L;
               private String lastShieldPkg = "";
               private long lastBackTime = 0L;
+              private long lastPromptTime = 0L;
               private long lastSkipTime = 0L;
               private boolean adMuted = false;
               private int savedVolume = -1;
@@ -1682,9 +1843,9 @@ jobs:
 
                       boolean passActive = store.isSocialPassActive();
                       if (YT_PKG.equals(pkg)) {
-                          // 2. YouTube Shorts Blocker (paused during temporary Reel/Short Pass)
+                          // 2. YouTube Shorts Blocker (shows quick 2/5/10/20m Pass popup)
                           if (blockingActive && !passActive && store.isBlockShortsEnabled() && hasAnyId(root, YT_SHORTS_IDS)) {
-                              goBackThrottled(true);
+                              showPassPrompt("Shorts");
                               return;
                           }
                           // 3. YouTube Ad Auto-Skip & Mute
@@ -1701,15 +1862,17 @@ jobs:
                                   if (!hasAnyId(root, IG_DM_SAFE_IDS)) {
                                       boolean inReels = hasAnyId(root, IG_REELS_IDS);
                                       boolean inFeed = hasAnyId(root, IG_FEED_OR_EXPLORE_IDS);
-                                      if (inReels || inFeed) {
+                                      if (inReels) {
+                                          showPassPrompt("Reels");
+                                      } else if (inFeed) {
                                           if (!redirectToIgDms(root)) {
-                                              goBackThrottled(true);
+                                              showPassPrompt("Instagram Feed");
                                           }
                                       }
                                   }
                               } else if (store.isBlockReelsEnabled() && hasAnyId(root, IG_REELS_IDS)) {
-                                  // 5. Instagram Reels-Only Blocker
-                                  goBackThrottled(true);
+                                  // 5. Instagram Reels-Only Blocker (shows quick 2/5/10/20m Pass popup)
+                                  showPassPrompt("Reels");
                               }
                           }
                       } else {
@@ -1737,6 +1900,17 @@ jobs:
                   i.putExtra("reason", reason);
                   i.putExtra("used", usedMin);
                   i.putExtra("quota", quotaMin);
+                  startActivity(i);
+              }
+
+              private void showPassPrompt(String kind) {
+                  long now = System.currentTimeMillis();
+                  if (now - lastPromptTime < 4000L) return;
+                  lastPromptTime = now;
+                  store.recordShortBlocked();
+                  Intent i = new Intent(this, PassPromptActivity.class);
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  i.putExtra("kind", kind);
                   startActivity(i);
               }
 
@@ -2511,6 +2685,218 @@ jobs:
                   t.setState(BlockService.on ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
                   t.setLabel(BlockService.on ? "Focus ON" : "Focus OFF");
                   t.updateTile();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/devil/blocker/PassPromptActivity.java <<'EOF'
+          package com.devil.blocker;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.Window;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          // Translucent pop-up card shown right over Instagram/YouTube when Reels, Feed, or Shorts are blocked.
+          public class PassPromptActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  render();
+              }
+
+              @Override protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  render();
+              }
+
+              private void render() {
+                  Store store = new Store(this);
+                  UiKit ui = new UiKit(this, store.isLightTheme());
+                  Window w = getWindow();
+                  if (w != null) {
+                      w.setBackgroundDrawableResource(android.R.color.transparent);
+                  }
+
+                  String kind = getIntent().getStringExtra("kind");
+                  if (kind == null || kind.isEmpty()) kind = "Reels";
+
+                  LinearLayout backdrop = ui.col();
+                  backdrop.setBackgroundColor(Color.parseColor("#B305070B"));
+                  backdrop.setGravity(Gravity.CENTER);
+                  backdrop.setPadding(ui.dp(24), ui.dp(24), ui.dp(24), ui.dp(24));
+                  backdrop.setOnClickListener(v -> goBackHome());
+
+                  LinearLayout card = ui.card();
+                  card.setPadding(ui.dp(22), ui.dp(24), ui.dp(22), ui.dp(22));
+                  card.setGravity(Gravity.CENTER_HORIZONTAL);
+                  card.setOnClickListener(v -> { /* consume tap */ });
+
+                  TextView badge = ui.badge(kind.toUpperCase(java.util.Locale.ROOT) + " BLOCKED",
+                          ui.p.red, ui.p.redSoft);
+                  LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-2, -2);
+                  blp.gravity = Gravity.CENTER_HORIZONTAL;
+                  card.addView(badge, blp);
+
+                  TextView title = ui.text("Take a quick pause", 20, ui.p.text, true);
+                  title.setGravity(Gravity.CENTER);
+                  ui.add(card, title, 12);
+
+                  TextView sub = ui.text(
+                          "Need to watch a shared link? Pick a temporary pass - blocking resumes automatically.",
+                          13.5f, ui.p.muted, false);
+                  sub.setGravity(Gravity.CENTER);
+                  ui.add(card, sub, 6);
+
+                  // 4 Pass Duration Buttons: 2m, 5m, 10m, 20m
+                  LinearLayout passRow = ui.row();
+                  int[] mins = {2, 5, 10, 20};
+                  for (int i = 0; i < mins.length; i++) {
+                      final int m = mins[i];
+                      TextView btn = ui.outlineButton(m + "m", ui.p.accent, () -> {
+                          store.startSocialPass(m);
+                          FocusWidgetProvider.updateAll(this);
+                          if (BlockService.on) {
+                              startService(new Intent(this, BlockService.class).setAction("REFRESH_NOTIF"));
+                          }
+                          Toast.makeText(this, m + "m pass active - auto re-locks after", Toast.LENGTH_SHORT).show();
+                          finish();
+                      });
+                      btn.setPadding(ui.dp(6), ui.dp(12), ui.dp(6), ui.dp(12));
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+                      if (i > 0) lp.leftMargin = ui.dp(8);
+                      passRow.addView(btn, lp);
+                  }
+                  ui.add(card, passRow, 18);
+
+                  TextView stayBtn = ui.primaryButton("Stay Focused", ui.p.green, ui.p.onAccent, this::goBackHome);
+                  ui.add(card, stayBtn, 14);
+
+                  LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+                  int maxW = ui.dp(420);
+                  int screenW = getResources().getDisplayMetrics().widthPixels;
+                  clp.width = Math.min(screenW - ui.dp(48), maxW);
+                  backdrop.addView(card, clp);
+                  setContentView(backdrop);
+              }
+
+              private void goBackHome() {
+                  Intent home = new Intent(Intent.ACTION_MAIN);
+                  home.addCategory(Intent.CATEGORY_HOME);
+                  home.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  startActivity(home);
+                  finish();
+              }
+
+              @Override public void onBackPressed() {
+                  goBackHome();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/devil/blocker/FocusWidgetProvider.java <<'EOF'
+          package com.devil.blocker;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.VpnService;
+          import android.widget.RemoteViews;
+          import android.widget.Toast;
+
+          public class FocusWidgetProvider extends AppWidgetProvider {
+              public static final String ACTION_TOGGLE = "com.devil.blocker.WIDGET_TOGGLE";
+              public static final String ACTION_PASS_5M = "com.devil.blocker.WIDGET_PASS_5M";
+
+              @Override public void onUpdate(Context context, AppWidgetManager mgr, int[] ids) {
+                  for (int id : ids) updateOne(context, mgr, id);
+              }
+
+              @Override public void onReceive(Context context, Intent intent) {
+                  super.onReceive(context, intent);
+                  if (intent == null || intent.getAction() == null) return;
+                  Store store = new Store(context);
+                  String action = intent.getAction();
+                  if (ACTION_PASS_5M.equals(action)) {
+                      if (store.isSocialPassActive()) {
+                          store.clearSocialPass();
+                          Toast.makeText(context, "Pass ended - guards active", Toast.LENGTH_SHORT).show();
+                      } else {
+                          store.startSocialPass(5);
+                          Toast.makeText(context, "5m Reel/Short pass active", Toast.LENGTH_SHORT).show();
+                      }
+                      if (BlockService.on) {
+                          context.startService(new Intent(context, BlockService.class).setAction("REFRESH_NOTIF"));
+                      }
+                      updateAll(context);
+                  } else if (ACTION_TOGGLE.equals(action)) {
+                      if (BlockService.on) {
+                          if (store.isFocusLocked() || store.hasPin()) {
+                              Intent open = new Intent(context, MainActivity.class);
+                              open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              context.startActivity(open);
+                              return;
+                          }
+                          BlockService.on = false;
+                          context.startService(new Intent(context, BlockService.class).setAction("STOP"));
+                      } else {
+                          if (VpnService.prepare(context) != null) {
+                              Intent open = new Intent(context, MainActivity.class);
+                              open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              context.startActivity(open);
+                              return;
+                          }
+                          BlockService.on = true;
+                          context.startForegroundService(new Intent(context, BlockService.class));
+                      }
+                      updateAll(context);
+                  }
+              }
+
+              public static void updateAll(Context context) {
+                  AppWidgetManager mgr = AppWidgetManager.getInstance(context);
+                  int[] ids = mgr.getAppWidgetIds(new ComponentName(context, FocusWidgetProvider.class));
+                  for (int id : ids) updateOne(context, mgr, id);
+              }
+
+              private static void updateOne(Context context, AppWidgetManager mgr, int id) {
+                  Store store = new Store(context);
+                  RemoteViews rv = new RemoteViews(context.getPackageName(), R.layout.focus_widget);
+                  boolean on = BlockService.on;
+                  boolean pass = store.isSocialPassActive();
+
+                  rv.setTextViewText(R.id.widget_status, pass ? "PASS" : (on ? "ON" : "OFF"));
+                  rv.setTextColor(R.id.widget_status, pass ? 0xFFF59E0B : (on ? 0xFF10B981 : 0xFFEF4444));
+                  rv.setTextViewText(R.id.widget_subtitle,
+                          store.getTodayBlocked() + " blocked today  -  " + store.getStreakDays() + "d streak");
+                  rv.setTextViewText(R.id.widget_btn_toggle, on ? "Pause" : "Start");
+                  rv.setTextViewText(R.id.widget_btn_pass, pass ? "End Pass" : "5m Pass");
+
+                  Intent toggleI = new Intent(context, FocusWidgetProvider.class).setAction(ACTION_TOGGLE);
+                  PendingIntent togglePi = PendingIntent.getBroadcast(context, 10, toggleI,
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  rv.setOnClickPendingIntent(R.id.widget_btn_toggle, togglePi);
+
+                  Intent passI = new Intent(context, FocusWidgetProvider.class).setAction(ACTION_PASS_5M);
+                  PendingIntent passPi = PendingIntent.getBroadcast(context, 11, passI,
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  rv.setOnClickPendingIntent(R.id.widget_btn_pass, passPi);
+
+                  Intent openI = new Intent(context, MainActivity.class);
+                  openI.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent openPi = PendingIntent.getActivity(context, 12, openI,
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  rv.setOnClickPendingIntent(R.id.widget_btn_open, openPi);
+
+                  mgr.updateAppWidget(id, rv);
               }
           }
           EOF
